@@ -118,7 +118,7 @@ export const LiveChangesView: React.FC<LiveChangesViewProps> = ({
         }}
       >
         <span>
-          Changes lists files modified on disk during this session and their line diffs. Save any .py file in your editor to see changes appear here.
+          Changes lists files modified on disk during this session and their line diffs. Save a text file in your editor to see changes appear here.
         </span>
       </div>
 

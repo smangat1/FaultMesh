@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from faultmesh.replay.models import CAPTURE_SCHEMA_VERSION, CaptureEnvelope
-from faultmesh.replay.store import ReplayStore, ReplayStoreError
+from faultmesh.replay.store import CODEX_CURSOR_PREFIX, ReplayStore, ReplayStoreError
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,8 @@ def ingest_jsonl(
         raise ReplayStoreError("capture source must be a regular file")
     stat = source.stat()
     name = source_name or source.name
+    if name.startswith(CODEX_CURSOR_PREFIX):
+        raise ReplayStoreError("capture source name uses the reserved Codex namespace")
     cursor = store.get_cursor(session_id, name)
     generation = int(cursor["generation"]) if cursor is not None else 0
     offset = int(cursor["offset"]) if cursor is not None else 0

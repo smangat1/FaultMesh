@@ -7,6 +7,9 @@ from typing import Any
 
 import pytest
 
+from faultmesh.replay.store import ReplayStore
+from faultmesh.replay.views import export_session, select_export_checkpoint
+from faultmesh.spectate import engine as spectate_engine
 from faultmesh.spectate.engine import (
     SpectateEngine,
     _relative_inside,
@@ -41,6 +44,7 @@ def make_engine(
         sink=records.append,
         clock=clock,
         sleeper=clock.advance,
+        python_structure=True,
     )
 
 
@@ -217,7 +221,6 @@ def test_huge_many_binary_crlf_and_long_line_are_bounded_and_labeled(tmp_path: P
     assert any(item["reason"] == "max_file_bytes" for item in errors)
     snapshot = event_records(records, "initial_snapshot")[0]
     assert [item["path"] for item in snapshot["files"]] == [
-        "b_binary.py",
         "c_crlf.py",
         "d_long.py",
     ]
@@ -227,8 +230,8 @@ def test_huge_many_binary_crlf_and_long_line_are_bounded_and_labeled(tmp_path: P
     (tmp_path / "d_long.py").write_text("value = 'abcdefghi'\n", encoding="utf-8")
     engine.poll_once()
     sources = {item["path"]: item for item in event_records(records, "source")}
-    assert sources["b_binary.py"]["complete"] is False
-    assert sources["b_binary.py"]["skipped_reason"] == "non_utf8"
+    assert "b_binary.py" not in sources
+    assert any(item["reason"] == "non_utf8" for item in errors)
     assert sources["c_crlf.py"]["text"] == "a = 1\r\nb = 3\r\n"
     assert sources["d_long.py"]["complete"] is False
     assert sources["d_long.py"]["skipped_reason"] == "max_line_length"
@@ -280,6 +283,7 @@ def test_missing_root_and_permission_error_report_cleanly(
     monkeypatch.setattr(os, "scandir", denied)
     engine.poll_once()
     assert event_records(records, "watch_error")[-1]["reason"] == "permission_denied"
+    assert event_records(records, "file_changed") == []
     monkeypatch.setattr(os, "scandir", original_scandir)
     shutil.rmtree(tmp_path)
     assert engine.poll_once() is False
@@ -331,3 +335,119 @@ def test_sequence_and_schema_are_valid_for_every_record(tmp_path: Path) -> None:
     assert len({record["session_id"] for record in records}) == 1
     for record in records:
         EVENT_ADAPTER.validate_python(record)
+
+
+def test_temporary_read_failure_retries_without_a_second_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    path = root / "config.json"
+    path.write_bytes(b'{"value":1}')
+    records: list[dict[str, Any]] = []
+    clock = ManualClock()
+    limits = default_limits().model_copy(update={"debounce_ms": 0})
+    original_read = spectate_engine.read_stable_file
+
+    def denied(*_args: object) -> str:
+        return "PermissionError"
+
+    with ReplayStore(tmp_path / "store") as store:
+        watcher = SpectateEngine(root, store=store, sink=records.append, clock=clock, limits=limits)
+        watcher.start()
+        path.write_bytes(b'{"value":2}')
+        monkeypatch.setattr(spectate_engine, "read_stable_file", denied)
+        watcher.poll_once()
+        clock.advance(0.3)
+        watcher.poll_once()
+        assert event_records(records, "file_changed") == []
+        assert len(event_records(records, "watch_error")) == 1
+        monkeypatch.setattr(spectate_engine, "read_stable_file", original_read)
+        clock.advance(0.3)
+        watcher.poll_once()
+        watcher.stop()
+        exported = export_session(store, watcher.session_id)
+
+    assert len(event_records(records, "file_changed")) == 1
+    assert any("permission_denied" in (item.gap_reason or "") for item in exported.records)
+    unavailable = next(
+        item for item in exported.timeline if item.completeness == "partial"
+    )
+    assert select_export_checkpoint(exported, unavailable.sequence).files == []
+    assert exported.timeline[-1].changed_files[0].change == "modified"
+    patch_text = exported.timeline[-1].changed_files[0].unified_diff
+    assert "No newline at end of file" in (patch_text or "")
+
+
+def test_identical_copy_and_delete_are_not_reported_as_rename(tmp_path: Path) -> None:
+    old = tmp_path / "old.ts"
+    new = tmp_path / "new.ts"
+    old.write_bytes(b"same bytes")
+    records: list[dict[str, Any]] = []
+    watcher = SpectateEngine(
+        tmp_path, limits=default_limits().model_copy(update={"debounce_ms": 0}),
+        sink=records.append,
+    )
+    watcher.start()
+    shutil.copyfile(old, new)
+    old.unlink()
+    watcher.poll_once()
+    watcher.stop()
+    assert {(event["kind"], event["path"]) for event in event_records(records, "file_changed")} == {
+        ("deleted", "old.ts"),
+        ("created", "new.ts"),
+    }
+
+
+def test_admitting_a_previously_omitted_path_does_not_invent_a_creation(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    first = root / "first.txt"
+    second = root / "second.txt"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    records: list[dict[str, Any]] = []
+    with ReplayStore(tmp_path / "store") as store:
+        watcher = SpectateEngine(
+            root, store=store, sink=records.append,
+            limits=default_limits().model_copy(update={"max_files": 1, "debounce_ms": 0}),
+        )
+        watcher.start()
+        first.unlink()
+        watcher.poll_once()
+        watcher.stop()
+        exported = export_session(store, watcher.session_id)
+
+    assert [(item["path"], item["kind"]) for item in event_records(records, "file_changed")] == [
+        ("first.txt", "deleted"),
+    ]
+    checkpoint = exported.timeline[-1]
+    assert [(item.path, item.change) for item in checkpoint.changed_files] == [
+        ("first.txt", "deleted"),
+    ]
+    assert select_export_checkpoint(exported, checkpoint.sequence).files[0].text == "second"
+
+
+def test_codex_observer_receipt_does_not_create_a_checkpoint(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "source.ts"
+    source.write_text("const n = 1;\n", encoding="utf-8")
+    clock = ManualClock()
+    with ReplayStore(project / "recordings") as store:
+        engine = SpectateEngine(
+            project, store=store, sink=lambda _: None, clock=clock, sleeper=clock.advance,
+            limits=default_limits().model_copy(update={"debounce_ms": 0}),
+        )
+        engine.start()
+        receipt = project / "receipt.json"
+        receipt.write_text('{"schema_version":"replay-codex-ingestion-1.0"}\n', encoding="utf-8")
+        engine.poll_once()
+        assert len(store.list_records(engine.session_id)) == 1
+        source.write_text("const n = 2;\n", encoding="utf-8")
+        engine.poll_once()
+        records = store.list_records(engine.session_id)
+        assert len(records) == 2 and records[-1].observed_paths == ["source.ts"]
+        manifest_id = records[-1].manifest_id
+        assert manifest_id is not None
+        assert [file.path for file in store.get_manifest(manifest_id).files] == ["source.ts"]

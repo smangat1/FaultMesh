@@ -31,15 +31,14 @@ def test_capture_preserves_exact_bytes_and_visible_skips(tmp_path: Path) -> None
     captured = capture_snapshot(root)
 
     by_path = {item.path: item for item in captured.payloads}
-    assert set(by_path) == {"broken.py", "value.py"}
+    assert set(by_path) == {"broken.py", "value.py", "web.ts"}
     assert by_path["value.py"].content_base64 == "ZGVmIHZhbHVlKCk6DQogICAgcmV0dXJuIDENCg=="
-    assert captured.manifest.files[0].parse_ok is False
+    assert all(item.parse_ok is None for item in captured.manifest.files)
     reasons = {(item.path, item.reason) for item in captured.manifest.skipped}
     assert (".env.local", SkipReason.SECRET_LIKE_NAME) in reasons
     assert ("binary.py", SkipReason.BINARY) in reasons
     assert ("escape.py", SkipReason.SYMLINK) in reasons
     assert ("non_utf8.py", SkipReason.NON_UTF8) in reasons
-    assert ("web.ts", SkipReason.NON_PYTHON_SOURCE) in reasons
     assert ("node_modules", SkipReason.IGNORED_DIRECTORY) in reasons
     assert captured.manifest.partial is True
 
@@ -107,3 +106,33 @@ def test_explicit_cli_lifecycle_lists_stops_and_deletes(tmp_path: Path) -> None:
         app, ["replay-delete", session_id, "--store", str(store)]
     )
     assert deleted.exit_code == 0
+
+
+def test_capture_skips_secret_folders_artifacts_and_directory_symlinks(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    for directory in ("secret-data", ".faultmesh-v1", "target", "node_modules"):
+        folder = root / directory
+        folder.mkdir()
+        (folder / "data.txt").write_bytes(b"excluded")
+    (root / "linked").symlink_to(tmp_path, target_is_directory=True)
+    (root / ".npmrc").write_bytes(b"excluded")
+    (root / "compiled.class").write_bytes(b"excluded")
+    (root / "previous-export.json").write_bytes(b'{"schema_version":"replay-export-1.1"}')
+    (root / "control").write_bytes(b"binary\x01")
+    (root / "README").write_bytes(b"included")
+
+    snapshot = capture_snapshot(root)
+
+    assert [item.path for item in snapshot.manifest.files] == ["README"]
+    assert {item.path: item.reason for item in snapshot.manifest.skipped} == {
+        "secret-data": SkipReason.SECRET_LIKE_NAME,
+        ".faultmesh-v1": SkipReason.IGNORED_DIRECTORY,
+        "target": SkipReason.IGNORED_DIRECTORY,
+        "node_modules": SkipReason.IGNORED_DIRECTORY,
+        "linked": SkipReason.SYMLINK,
+        ".npmrc": SkipReason.SECRET_LIKE_NAME,
+        "compiled.class": SkipReason.IGNORED_ARTIFACT,
+        "previous-export.json": SkipReason.IGNORED_ARTIFACT,
+        "control": SkipReason.BINARY,
+    }

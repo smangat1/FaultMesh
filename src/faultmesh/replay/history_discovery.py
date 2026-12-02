@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,9 +17,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from faultmesh.replay.claude_history import KNOWN_CLAUDE_FORMAT_VERSIONS
-from faultmesh.replay.codex_history import KNOWN_CODEX_FORMAT_VERSIONS
-from faultmesh.replay.history_context import strip_injected_context
+from faultmesh.replay.claude_history import KNOWN_CLAUDE_FORMAT_VERSIONS, claude_user_prompt
+from faultmesh.replay.codex_history import (
+    PAGINATED_CODEX_VERSION,
+    codex_prompt_preview_inputs,
+    supported_codex_history,
+)
+from faultmesh.replay.history_context import prompt_title_line, strip_injected_context
 from faultmesh.replay.privacy import redact_history_text
 from faultmesh.replay.thread_history import ThreadHistoryError, ThreadHistoryReader
 
@@ -55,7 +60,7 @@ class HistorySessionIndex(BaseModel):
     project_display_name: str
     started_at: datetime
     ended_at: datetime
-    prompt_count: int = Field(ge=0)
+    prompt_count: int | None = Field(ge=0)
     first_prompt_preview: str | None = None
     format_version: str | None = None
     parse_status: ParseStatus
@@ -363,7 +368,7 @@ def _unsupported_index(
         project_display_name=project_display,
         started_at=timestamp,
         ended_at=timestamp,
-        prompt_count=0,
+        prompt_count=None,
         format_version=None,
         parse_status="unsupported",
         unsupported_reason=reason,
@@ -391,51 +396,11 @@ def _json_objects(data: bytes) -> tuple[list[dict[str, object]], bool]:
     return values, corrupt
 
 
-def _codex_prompt(value: dict[str, object]) -> str | None:
-    if value.get("type") != "response_item":
-        return None
-    payload = value.get("payload")
-    if not isinstance(payload, dict) or payload.get("type") != "message":
-        return None
-    if payload.get("role") != "user":
-        return None
-    content = payload.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return None
-    parts: list[str] = []
-    for item in content:
-        if isinstance(item, dict):
-            text = item.get("text")
-            if isinstance(text, str):
-                parts.append(text)
-    return "\n".join(parts) if parts else None
-
-
-def _claude_prompt(value: dict[str, object]) -> str | None:
-    if value.get("type") != "user" or value.get("isMeta") is True:
-        return None
-    message = value.get("message")
-    content = message.get("content") if isinstance(message, dict) else value.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return None
-    parts: list[str] = []
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "text":
-            text = block.get("text")
-            if isinstance(text, str):
-                parts.append(text)
-    return "\n".join(parts) if parts else None
-
-
 def _preview(prompts: list[str], preview_characters: int) -> tuple[str | None, list[str]]:
     if not prompts:
         return None, []
     redacted = redact_history_text(prompts[0], max(1024, preview_characters * 4))
-    value = str(redacted.value).replace("\n", " ")[:preview_characters]
+    value = prompt_title_line(str(redacted.value))[:preview_characters]
     return value, list(redacted.redaction_types)
 
 
@@ -498,19 +463,11 @@ def _index_codex(
     if metadata_time is not None:
         timestamps.append(metadata_time)
     fallback = _fallback_time(path)
-    prompts: list[str] = []
-    injected_context_messages = 0
-    for value in values:
-        raw_prompt = _codex_prompt(value)
-        if raw_prompt is None:
-            continue
-        prompt, injected = strip_injected_context(raw_prompt)
-        if injected:
-            injected_context_messages += 1
-        if prompt is not None:
-            prompts.append(prompt)
+    prompts, injected_context_messages = codex_prompt_preview_inputs(
+        values, paginated=format_version == PAGINATED_CODEX_VERSION,
+    )
     preview, redaction_types = _preview(prompts, preview_characters)
-    unsupported = format_version not in KNOWN_CODEX_FORMAT_VERSIONS
+    unsupported = not supported_codex_history(format_version, metadata.get("history_mode"))
     return HistorySessionIndex(
         session_id=session_id,
         tool="codex",
@@ -518,7 +475,7 @@ def _index_codex(
         project_display_name=project_display,
         started_at=min(timestamps) if timestamps else fallback,
         ended_at=max(timestamps) if timestamps else fallback,
-        prompt_count=len(prompts),
+        prompt_count=None if unsupported else len(prompts),
         first_prompt_preview=preview,
         format_version=format_version,
         parse_status="unsupported" if unsupported else ("partial" if corrupt else "ok"),
@@ -576,7 +533,16 @@ def _index_claude(
         if parsed is not None
     ]
     fallback = _fallback_time(path)
-    prompts = [text for value in values for text in [_claude_prompt(value)] if text is not None]
+    seen_uuids: set[str] = set()
+    prompts = []
+    for value in values:
+        identity = value.get("uuid")
+        if isinstance(identity, str) and identity:
+            if identity in seen_uuids:
+                continue
+            seen_uuids.add(identity)
+        if value.get("formatVersion") == format_version and (text := claude_user_prompt(value)):
+            prompts.append(text)
     preview, redaction_types = _preview(prompts, preview_characters)
     unsupported = format_version not in KNOWN_CLAUDE_FORMAT_VERSIONS
     return HistorySessionIndex(
@@ -586,7 +552,7 @@ def _index_claude(
         project_display_name=project_display,
         started_at=min(timestamps) if timestamps else fallback,
         ended_at=max(timestamps) if timestamps else fallback,
-        prompt_count=len(prompts),
+        prompt_count=None if unsupported else len(prompts),
         first_prompt_preview=preview,
         format_version=format_version,
         parse_status="unsupported" if unsupported else ("partial" if corrupt else "ok"),
@@ -923,6 +889,65 @@ def find_history_source(
         if matches:
             return candidate_tool, matches[0]
     raise KeyError(f"unknown history session: {session_id}")
+
+
+def find_live_codex_source(thread_id: str, *, root: Path | None = None) -> Path:
+    """Locate an explicitly selected UUID by filename without opening other histories."""
+    history_root = root if root is not None else default_codex_history_root()
+    paths, _ = _history_files(history_root, "codex")
+    suffix = f"-{thread_id}.jsonl"
+    matches = [
+        path for path in paths if path.name.startswith("rollout-") and path.name.endswith(suffix)
+    ]
+    if len(matches) != 1:
+        raise ValueError("could not select one active Codex rollout; supply --rollout")
+    return matches[0]
+
+
+def live_codex_sources(
+    project: Path, *, since_ms: int, bound_ids: tuple[str, ...], limit: int,
+) -> dict[str, Path]:
+    """Read the local catalog's indexed project lookup without opening unrelated rollouts."""
+    catalog = default_codex_catalog_path()
+    root = default_codex_history_root().resolve()
+    if not catalog.is_file():
+        return {}
+    cwd = str(project)
+    aliases = {cwd}
+    if cwd.startswith(("/private/var/", "/private/tmp/")):
+        aliases.add(cwd.removeprefix("/private"))
+    placeholders = ",".join("?" for _ in aliases)
+    uri = f"{catalog.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as db:
+        db.execute("PRAGMA query_only = ON")
+        rows = db.execute(
+            "SELECT id, rollout_path FROM threads WHERE archived = 0 "
+            f"AND cwd IN ({placeholders}) AND updated_at_ms >= ? "
+            "ORDER BY updated_at_ms DESC LIMIT ?",
+            (*sorted(aliases), since_ms, limit),
+        ).fetchall()
+        if bound_ids:
+            bound = ",".join("?" for _ in bound_ids)
+            rows.extend(db.execute(
+                f"SELECT id, rollout_path FROM threads WHERE archived = 0 AND id IN ({bound})",
+                bound_ids,
+            ).fetchall())
+    sources = {}
+    for thread_id, rollout in rows:
+        if not isinstance(thread_id, str) or not isinstance(rollout, str):
+            continue
+        path = Path(rollout)
+        if not path.is_absolute() or path.is_symlink() or not path.name.endswith(
+            f"-{thread_id}.jsonl"
+        ):
+            continue
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved.is_relative_to(root):
+            sources[thread_id] = resolved
+    return sources
 
 
 def _source_key(tool: HistoryTool, root: Path, path: Path) -> str:

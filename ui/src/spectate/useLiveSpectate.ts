@@ -29,13 +29,17 @@ export function useLiveSpectate({ onLiveStateChange }: UseLiveSpectateOptions = 
   useEffect(() => {
     if (!bridge) return;
     const unsubscribe = bridge.onSpectateEvent((record: SpectateEvent) => {
-      dispatch(record);
+      if (!bridge.onLiveReview || !['initial_snapshot', 'file_changed', 'source', 'diff',
+        'structure_update', 'relationship_update', 'evidence_stale'].includes(record.event)) {
+        dispatch(record);
+      }
       if (record.event === 'session_started') {
         setWatching(true);
         setStatusNote(null);
         return;
       }
       if (record.event === 'file_changed' && record.path) {
+        if (bridge.onLiveReview) return;
         if (!dismissedFiles.current.has(record.path)) {
           if (bannerTimer.current) clearTimeout(bannerTimer.current);
           bannerTimer.current = setTimeout(() => setBannerPath(record.path ?? null), 120);

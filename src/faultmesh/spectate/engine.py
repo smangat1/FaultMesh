@@ -1,37 +1,85 @@
-"""Bounded, polling-based observation of stable Python source versions."""
+"""Bounded, polling-based observation of stable UTF-8 file versions."""
 
 from __future__ import annotations
 
 import difflib
-import fnmatch
 import hashlib
 import json
 import os
 import re
 import signal
+import sqlite3
 import stat
 import sys
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 
-from faultmesh.analysis.project import IGNORED_PARTS
+from faultmesh.replay.capture import (
+    IGNORED_DIRECTORIES,
+    capture_file_payload,
+    file_skip_reason,
+    is_replay_store,
+    read_stable_file,
+    snapshot_from_payloads,
+    text_skip_reason,
+)
+from faultmesh.replay.codex_live import ProjectCodexObserver
+from faultmesh.replay.models import (
+    CaptureFilePayload,
+    CaptureLimits,
+    ReplayRecord,
+    SkippedPath,
+    SkipReason,
+)
+from faultmesh.replay.privacy import SECRET_LIKE_PATH_PATTERNS
+from faultmesh.replay.store import ReplayStore, ReplayStoreError
+from faultmesh.replay.views import unified_diff_lines
 from faultmesh.spectate.models import EVENT_ADAPTER, SCHEMA_VERSION, IgnoreSummary, Limits
 from faultmesh.structure.index import index_python_bytes
 from faultmesh.structure.models import FileNode, SkipRecord, StructureIndex, SymbolNode
 from faultmesh.structure.relationships import build_relationships_from_sources
 
-SECRET_PATTERNS = (".env*", "*.pem", "*.key", "id_rsa*", "credentials*")
+_PERMANENT_READS = {
+    "max_file_bytes", "max_snapshot_bytes", "max_files",
+    "binary", "non_utf8", "ignored_artifact", "not_regular_file",
+}
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 class SpectateError(RuntimeError):
     """A safe, user-facing watcher setup error."""
+
+
+@contextmanager
+def _watch_lock(store: ReplayStore | None, project: Path) -> Iterator[None]:
+    if store is None:
+        yield
+        return
+    locks = store.root / ".watch-locks"
+    locks.mkdir(exist_ok=True)
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    with (locks / key).open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SpectateError("project is already watched in this replay store") from exc
+        yield
 
 
 @dataclass(frozen=True)
@@ -40,10 +88,15 @@ class StatKey:
     inode: int
     size: int
     mtime_ns: int
+    ctime_ns: int
+    links: int
 
     @classmethod
     def from_stat(cls, value: os.stat_result) -> StatKey:
-        return cls(value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+        return cls(
+            value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
+            value.st_ctime_ns, value.st_nlink,
+        )
 
 
 @dataclass(frozen=True)
@@ -64,6 +117,16 @@ class FileState:
     last_good_symbols: list[SymbolNode]
     last_good_data: bytes | None
     last_good_sha256: str | None
+    parsed: bool = False
+
+
+@dataclass(frozen=True)
+class ObservedChange:
+    kind: str
+    path: str
+    previous: FileState | None
+    current: FileState | None
+    from_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +136,11 @@ class ScanIssue:
     path: str | None
     recoverable: bool = True
 
+    def covers(self, path: str) -> bool:
+        return self.path in (None, ".", path) or (
+            self.operation == "scan_directory" and path.startswith(f"{self.path}/")
+        )
+
 
 @dataclass
 class ScanResult:
@@ -80,12 +148,17 @@ class ScanResult:
     skips: list[SkipRecord] = field(default_factory=list)
     issues: list[ScanIssue] = field(default_factory=list)
     omitted_count: int = 0
+    omitted_paths: list[str] = field(default_factory=list)
+
+    def unavailable(self, path: str) -> bool:
+        return any(issue.covers(path) for issue in self.issues)
 
 
 @dataclass
 class PendingChange:
     marker: StatKey | None
     since: float
+    prior_unknown: bool = False
 
 
 def default_limits() -> Limits:
@@ -99,11 +172,6 @@ def default_limits() -> Limits:
         debounce_ms=250,
         poll_ms=100,
     )
-
-
-def _is_secret(name: str) -> bool:
-    lowered = name.lower()
-    return any(fnmatch.fnmatchcase(lowered, pattern) for pattern in SECRET_PATTERNS)
 
 
 def _sha256(data: bytes) -> str:
@@ -128,7 +196,7 @@ def _file_snapshot(state: FileState) -> dict[str, object]:
         "path": state.path,
         "content_sha256": state.sha256,
         "line_count": state.file_node.line_count,
-        "parse_ok": state.file_node.parse_error is None,
+        "parse_ok": state.file_node.parse_error is None if state.parsed else None,
         "parse_error": state.file_node.parse_error,
     }
 
@@ -136,13 +204,13 @@ def _file_snapshot(state: FileState) -> dict[str, object]:
 def _changed_ranges(
     before: str | None, after: str | None
 ) -> tuple[list[dict[str, int]], list[tuple[int, int]], list[tuple[int, int]]]:
-    old_lines = before.splitlines() if before is not None else []
-    new_lines = after.splitlines() if after is not None else []
+    old_lines = before.splitlines(keepends=True) if before is not None else []
+    new_lines = after.splitlines(keepends=True) if after is not None else []
     public: list[dict[str, int]] = []
     old_ranges: list[tuple[int, int]] = []
     new_ranges: list[tuple[int, int]] = []
     for tag, old_start, old_end, new_start, new_end in difflib.SequenceMatcher(
-        None, old_lines, new_lines, autojunk=False
+        None, old_lines, new_lines
     ).get_opcodes():
         if tag == "equal":
             continue
@@ -169,22 +237,13 @@ def _diff_hunks(
     after_path: str,
     max_lines: int,
 ) -> tuple[str, list[dict[str, object]], bool]:
-    old_lines = before.splitlines() if before is not None else []
-    new_lines = after.splitlines() if after is not None else []
-    lines = list(
-        difflib.unified_diff(
-            old_lines,
-            new_lines,
-            fromfile=before_path,
-            tofile=after_path,
-            lineterm="",
-        )
-    )
+    lines = list(islice(unified_diff_lines(before, after, before_path, after_path), max_lines + 1))
     truncated = len(lines) > max_lines
     kept = lines[:max_lines]
     hunks: list[dict[str, object]] = []
     current: dict[str, object] | None = None
-    for line in kept:
+    display_lines = [line.removesuffix("\n") for line in kept]
+    for line in display_lines:
         match = _HUNK.match(line)
         if match is not None:
             current = {
@@ -199,7 +258,7 @@ def _diff_hunks(
             hunk_lines = current["lines"]
             assert isinstance(hunk_lines, list)
             hunk_lines.append(line)
-    return "\n".join(kept), hunks, truncated
+    return "\n".join(display_lines), hunks, truncated
 
 
 class SpectateEngine:
@@ -214,6 +273,12 @@ class SpectateEngine:
         evidence_hashes: Mapping[str, Collection[str]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        store: ReplayStore | None = None,
+        python_structure: bool = False,
+        observe_codex: bool = True,
+        resume_recording: str | None = None,
+        new_recording: bool = False,
+        review_only: bool = False,
     ) -> None:
         if root.is_symlink():
             raise SpectateError("watch root must not be a symlink")
@@ -236,13 +301,45 @@ class SpectateEngine:
         self.session_id = str(uuid.uuid4())
         self.sequence = 0
         self.states: dict[str, FileState] = {}
+        self.store = store
+        self.observe_codex = observe_codex
+        self.review_only = review_only
+        self.new_recording = new_recording
+        self.resume_recording = False
+        if resume_recording is not None:
+            if new_recording:
+                raise SpectateError("choose a new recording or provide a recording to resume")
+            self._resume(resume_recording)
+        self.python_structure = python_structure
+        self.recording: ReplayRecord | None = None
+        self.retry_after: dict[str, float] = {}
+        self.scan_issues: set[ScanIssue] = set()
         self.pending: dict[str, PendingChange] = {}
         self.blocked: dict[str, StatKey | None] = {}
         self.blocked_reasons: dict[str, str] = {}
         self.started = False
         self.ended = False
         self._last_omitted_count = 0
+        self._recorded_skips: list[SkippedPath] = []
+        self._recorded_partial = False
         self._event_times: deque[float] = deque()
+
+    def _resume(self, session_id: str) -> None:
+        if self.store is None or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session_id):
+            raise SpectateError("provide a valid recording ID from this project's watcher")
+        try:
+            session = self.store.get_session(session_id)
+        except KeyError:
+            raise SpectateError("recording not found in the selected store") from None
+        if self.store.get_project_root(session_id) != self.root:
+            raise SpectateError("recording does not belong to the selected project")
+        self.session_id = session_id
+        self.resume_recording = True
+        self.limits = self.limits.model_copy(update={
+            key: getattr(session.limits, key) for key in (
+                "max_files", "max_file_bytes", "max_snapshot_bytes", "max_store_bytes",
+            )
+        })
 
     def _emit(self, event: str, **payload: object) -> bool:
         now = self.clock()
@@ -266,8 +363,8 @@ class SpectateEngine:
         record = validated.model_dump(mode="json")
         size = len(json.dumps(record, separators=(",", ":")).encode("utf-8"))
         if size > self.limits.max_stdout_line_bytes:
-            if event == "watch_error":
-                raise SpectateError("max stdout line size is too small for a watch_error record")
+            if event in {"session_started", "watch_error"}:
+                raise SpectateError(f"max stdout line size is too small for {event}")
             self._emit(
                 "watch_error",
                 reason="max_stdout_line_bytes",
@@ -291,6 +388,14 @@ class SpectateEngine:
         recoverable: bool = True,
         skipped_count: int = 0,
     ) -> None:
+        if self.store is not None and self.recording is not None:
+            self.store.append_gap(
+                self.session_id,
+                source_identity=f"watch-gap:{self.sequence + 1}",
+                source_offset=0,
+                reason=f"{operation}: {reason}" + (f" ({path})" if path else ""),
+                provenance="filesystem_observation",
+            )
         self._emit(
             "watch_error",
             reason=reason,
@@ -303,15 +408,19 @@ class SpectateEngine:
     def _scan(self) -> ScanResult:
         result = ScanResult()
         try:
-            root_stat = self.root.stat()
+            root_stat = self.root.lstat()
         except FileNotFoundError:
             reason = "deleted"
             try:
-                for entry in os.scandir(self.root.parent):
-                    details = entry.stat(follow_symlinks=False)
-                    if (details.st_dev, details.st_ino) == self.root_identity:
-                        reason = "renamed"
-                        break
+                with os.scandir(self.root.parent) as siblings:
+                    for sibling in siblings:
+                        try:
+                            details = sibling.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if (details.st_dev, details.st_ino) == self.root_identity:
+                            reason = "renamed"
+                            break
             except OSError:
                 pass
             raise SpectateError(f"root_missing:{reason}") from None
@@ -319,120 +428,122 @@ class SpectateEngine:
             raise SpectateError("root_missing:permission_denied") from None
         except OSError:
             raise SpectateError("root_missing:unmounted") from None
-        if not stat.S_ISDIR(root_stat.st_mode):
+        if not stat.S_ISDIR(root_stat.st_mode) or (
+            root_stat.st_dev, root_stat.st_ino
+        ) != self.root_identity:
             raise SpectateError("root_missing:renamed")
+
         stack = [self.root]
-        new_capacity = max(0, self.limits.max_files - len(self.states))
-        new_files = 0
+        new_candidates: dict[str, StatKey] = {}
+        tracked = self.states.keys() | self.blocked.keys()
         while stack:
             current = stack.pop()
+            current_relative = current.relative_to(self.root).as_posix()
+            prefix = "" if current_relative == "." else f"{current_relative}/"
             try:
-                entries = sorted(os.scandir(current), key=lambda item: item.name)
-            except PermissionError:
-                relative = current.relative_to(self.root).as_posix()
-                result.issues.append(
-                    ScanIssue("permission_denied", "scan_directory", relative or None)
-                )
-                continue
-            except OSError:
-                relative = current.relative_to(self.root).as_posix()
-                result.issues.append(ScanIssue("unreadable", "scan_directory", relative or None))
+                if current.resolve(strict=True) != current:
+                    result.issues.append(ScanIssue("symlink", "scan_directory", current_relative))
+                    continue
+                with os.scandir(current) as directory:
+                    entries = sorted(directory, key=lambda item: item.name)
+            except OSError as exc:
+                reason = "permission_denied" if isinstance(exc, PermissionError) else "unreadable"
+                result.issues.append(ScanIssue(reason, "scan_directory", current_relative))
                 continue
             directories: list[Path] = []
             for entry in entries:
-                name = entry.name
-                if _is_secret(name):
+                relative = prefix + entry.name
+                if file_skip_reason(relative) is not None:
                     continue
-                path = Path(entry.path)
                 try:
                     if entry.is_symlink():
-                        if name.endswith(".py"):
-                            relative = path.relative_to(self.root).as_posix()
+                        if relative in tracked or any(
+                            item.startswith(f"{relative}/") for item in tracked
+                        ):
+                            result.issues.append(ScanIssue("symlink", "scan_directory", relative))
+                        if entry.name.endswith(".py"):
                             result.skips.append(
                                 SkipRecord(path=relative, reason="symlink_file", count=1)
                             )
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        if name in IGNORED_PARTS:
+                        if entry.name.lower() in IGNORED_DIRECTORIES:
                             continue
-                        if (path / ".git").is_file():
-                            relative = path.relative_to(self.root).as_posix()
-                            result.skips.append(
-                                SkipRecord(path=relative, reason="git_submodule", count=1)
-                            )
+                        path = current / entry.name
+                        if self.store is not None and path == self.store.root:
+                            continue
+                        if (path / ".git").is_file() or is_replay_store(path):
+                            continue
+                        if entry.name == "objects" and is_replay_store(current):
                             continue
                         directories.append(path)
                         continue
-                    if not entry.is_file(follow_symlinks=False) or not name.endswith(".py"):
+                    details = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(details.st_mode):
                         continue
-                    file_relative = _relative_inside(self.root, path)
-                    if file_relative is None or _is_secret(Path(file_relative).name):
-                        continue
-                    key = StatKey.from_stat(entry.stat(follow_symlinks=False))
-                    if file_relative in self.states:
-                        result.files[file_relative] = key
-                    elif new_files >= new_capacity:
-                        result.omitted_count += 1
-                    else:
-                        result.files[file_relative] = key
-                        new_files += 1
-                except (FileNotFoundError, OSError):
+                except FileNotFoundError:
+                    if relative in tracked:
+                        result.issues.append(ScanIssue("vanished_during_scan", "stat", relative))
                     continue
+                except OSError:
+                    result.issues.append(ScanIssue("unreadable", "stat", relative))
+                    continue
+                key = StatKey.from_stat(details)
+                if relative in tracked:
+                    result.files[relative] = key
+                elif len(new_candidates) < self.limits.max_files:
+                    new_candidates[relative] = key
+                else:
+                    result.omitted_count += 1
             stack.extend(reversed(directories))
+
+        occupied = len(tracked & result.files.keys())
+        if result.issues:
+            occupied += sum(result.unavailable(path) for path in tracked - result.files.keys())
+        capacity = max(0, self.limits.max_files - occupied)
+        for index, (new_path, key) in enumerate(new_candidates.items()):
+            if index < capacity:
+                result.files[new_path] = key
+            else:
+                result.omitted_paths.append(new_path)
+                result.omitted_count += 1
         result.files = dict(sorted(result.files.items()))
-        result.skips.sort(key=lambda item: (item.path, item.reason))
         return result
 
-    def _read_once(self, relative: str) -> ReadResult:
-        path = self.root / relative
-        resolved = _relative_inside(self.root, path)
-        if resolved != relative or path.is_symlink():
-            raise SpectateError("path_escape_or_symlink")
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        try:
-            descriptor = os.open(path, flags)
-        except PermissionError:
-            raise SpectateError("permission_denied") from None
-        except OSError as exc:
-            raise SpectateError("unreadable") from exc
-        try:
-            details = os.fstat(descriptor)
-            if not stat.S_ISREG(details.st_mode):
-                raise SpectateError("not_regular_file")
-            if details.st_size > self.limits.max_file_bytes:
-                raise SpectateError("max_file_bytes")
-            chunks: list[bytes] = []
-            remaining = self.limits.max_file_bytes + 1
-            while remaining:
-                chunk = os.read(descriptor, min(64 * 1024, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            data = b"".join(chunks)
-            if len(data) > self.limits.max_file_bytes:
-                raise SpectateError("max_file_bytes")
-            return ReadResult(StatKey.from_stat(details), data)
-        finally:
-            os.close(descriptor)
-
-    def _stable_read(self, relative: str) -> ReadResult:
-        first = self._read_once(relative)
-        second = self._read_once(relative)
-        if first.key != second.key or first.data != second.data:
+    def _stable_read(self, relative: str, expected: StatKey) -> ReadResult:
+        result = read_stable_file(self.root, relative, self.limits.max_file_bytes)
+        if isinstance(result, str):
+            reason = {
+                "file_too_large": "max_file_bytes",
+                "changed_during_read": "unstable_write",
+                "FileNotFoundError": "unstable_write",
+                "PermissionError": "permission_denied",
+                "not_regular_file": "not_regular_file",
+            }.get(result, "unreadable")
+            raise SpectateError(reason)
+        data, details = result
+        key = StatKey.from_stat(details)
+        if key != expected:
             raise SpectateError("unstable_write")
-        return second
+        if (skip_reason := text_skip_reason(data)) is not None:
+            raise SpectateError(str(skip_reason))
+        return ReadResult(key, data)
 
     def _state_from_read(
         self, relative: str, read: ReadResult, previous: FileState | None = None
     ) -> FileState:
+        text = read.data.decode("utf-8")
+        if not self.python_structure or Path(relative).suffix.lower() != ".py":
+            digest = _sha256(read.data)
+            return FileState(
+                relative, read.key, read.data, text, digest,
+                FileNode(
+                    id=f"file:{relative}", path=relative, module="", content_sha256=digest,
+                    line_count=_line_count(read.data), is_test=False,
+                ),
+                [], [], None, None,
+            )
         file_node, parsed_symbols, _error = index_python_bytes(relative, read.data)
-        try:
-            text = read.data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = None
         if file_node.parse_error is None:
             symbols = parsed_symbols
             last_good = parsed_symbols
@@ -463,9 +574,12 @@ class SpectateEngine:
             last_good_symbols=last_good,
             last_good_data=last_good_data,
             last_good_sha256=last_good_sha256,
+            parsed=True,
         )
 
     def _emit_relationship_update(self) -> None:
+        if not self.python_structure:
+            return
         files: list[FileNode] = []
         symbols: list[SymbolNode] = []
         sources: dict[str, bytes] = {}
@@ -478,6 +592,8 @@ class SpectateEngine:
         )
         for path in sorted(self.states):
             state = self.states[path]
+            if not state.parsed:
+                continue
             relationship_file = state.file_node
             relationship_source = state.data
             if state.file_node.parse_error is not None:
@@ -519,6 +635,41 @@ class SpectateEngine:
             partial_reasons=sorted(partial_reasons),
         )
 
+    def _skips(self, scan: ScanResult) -> tuple[list[SkippedPath], bool]:
+        skips = [
+            SkippedPath(path=issue.path or ".", reason=SkipReason.READ_ERROR, detail=issue.reason)
+            for issue in scan.issues
+        ]
+        skips.extend(
+            SkippedPath(path=path, reason=SkipReason.FILE_LIMIT)
+            for path in scan.omitted_paths
+        )
+        skips.extend(
+            SkippedPath(path=path, reason=reason)
+            for path, reason in self.blocked_reasons.items()
+            if reason != SkipReason.IGNORED_ARTIFACT or path in self.states
+        )
+        skips.sort(key=lambda item: (item.path, str(item.reason), item.detail or ""))
+        partial = bool(scan.omitted_count) or any(
+            item.reason != SkipReason.IGNORED_ARTIFACT for item in skips
+        )
+        return skips, partial
+
+    def _block(self, path: str, marker: StatKey, reason: str, operation: str) -> None:
+        previous_reason = self.blocked_reasons.get(path)
+        self.blocked[path] = marker
+        self.blocked_reasons[path] = reason
+        self.retry_after[path] = self.clock() + max(0.25, self.limits.debounce_ms / 1000)
+        self.pending.pop(path, None)
+        if reason != previous_reason and reason != "ignored_artifact":
+            self._watch_error(reason, operation, path=path, skipped_count=1)
+
+    def _unblock(self, path: str) -> None:
+        self.pending.pop(path, None)
+        self.blocked.pop(path, None)
+        self.blocked_reasons.pop(path, None)
+        self.retry_after.pop(path, None)
+
     def start(self) -> None:
         if self.started:
             raise SpectateError("watch session already started")
@@ -528,35 +679,60 @@ class SpectateEngine:
             root_display_name=self.root.name,
             limits=self.limits,
             ignore=IgnoreSummary(
-                ignored_parts=sorted(IGNORED_PARTS),
-                secret_patterns=list(SECRET_PATTERNS),
+                ignored_parts=sorted(IGNORED_DIRECTORIES),
+                secret_patterns=list(SECRET_LIKE_PATH_PATTERNS),
+                python_only=False,
             ),
+            replay_session_id=self.session_id if self.store is not None else None,
             diff_base="previous stable snapshot",
             tests_rerun=False,
         )
         scan = self._scan()
+        self.scan_issues = set(scan.issues)
         for issue in scan.issues:
-            self._watch_error(
-                issue.reason,
-                issue.operation,
-                path=issue.path,
-                recoverable=issue.recoverable,
-            )
+            self._watch_error(issue.reason, issue.operation, path=issue.path)
         if scan.omitted_count:
-            self._watch_error(
-                "max_files",
-                "initial_scan",
-                skipped_count=scan.omitted_count,
-            )
+            self._watch_error("max_files", "initial_scan", skipped_count=scan.omitted_count)
         self._last_omitted_count = scan.omitted_count
-        for relative in scan.files:
+        total_bytes = 0
+        for relative, key in scan.files.items():
             try:
-                read = self._stable_read(relative)
+                read = self._stable_read(relative, key)
+                if total_bytes + len(read.data) > self.limits.max_snapshot_bytes:
+                    raise SpectateError("max_snapshot_bytes")
                 self.states[relative] = self._state_from_read(relative, read)
+                total_bytes += len(read.data)
             except SpectateError as exc:
-                self.blocked[relative] = scan.files[relative]
-                self.blocked_reasons[relative] = str(exc)
-                self._watch_error(str(exc), "initial_read", path=relative, skipped_count=1)
+                self._block(relative, key, str(exc), "initial_read")
+
+        if self.store is not None:
+            skips, partial = self._skips(scan)
+            observed_at = datetime.now(UTC)
+            snapshot = snapshot_from_payloads(
+                [self._payload(state) for state in self.states.values()], skips, partial,
+            )
+            if self.resume_recording:
+                self.recording = self.store.resume_watch(self.session_id, self.root, snapshot)
+            else:
+                self.store.create_session(
+                    self.root, codex_version="faultmesh-live", session_id=self.session_id,
+                    limits=CaptureLimits(
+                        max_files=self.limits.max_files,
+                        max_file_bytes=self.limits.max_file_bytes,
+                        max_snapshot_bytes=self.limits.max_snapshot_bytes,
+                        max_store_bytes=self.limits.max_store_bytes,
+                    ),
+                    initial_snapshot=snapshot,
+                    observed_at=observed_at,
+                )
+                self.recording = self.store.list_records(self.session_id)[0]
+            self._recorded_skips, self._recorded_partial = skips, partial
+
+        if self.review_only:
+            self._emit(
+                "initial_snapshot", files=[], structure={"files": [], "symbols": [], "skips": []}
+            )
+            return
         files = [self.states[path].file_node for path in sorted(self.states)]
         symbols = [
             symbol
@@ -565,12 +741,57 @@ class SpectateEngine:
                 self.states[path].symbols, key=lambda item: (item.start_line, item.id)
             )
         ]
-        self._emit(
+        if not self._emit(
             "initial_snapshot",
             files=[_file_snapshot(self.states[path]) for path in sorted(self.states)],
             structure={"files": files, "symbols": symbols, "skips": scan.skips},
-        )
+        ):
+            self._emit(
+                "initial_snapshot", files=[], structure={"files": [], "symbols": [], "skips": []}
+            )
         self._emit_relationship_update()
+
+    @staticmethod
+    def _payload(state: FileState) -> CaptureFilePayload:
+        return capture_file_payload(
+            state.path, state.data, state.stat_key.mtime_ns, digest=state.sha256,
+        )
+
+    def _persist_changes(
+        self,
+        scan: ScanResult,
+        changes: list[ObservedChange],
+        updates: list[FileState],
+        observed_at: datetime,
+    ) -> str | None:
+        if self.store is None or self.recording is None:
+            return None
+        skips, partial = self._skips(scan)
+        if not updates and not changes and (
+            skips == self._recorded_skips and partial == self._recorded_partial
+        ):
+            return None
+        base_manifest_id = self.recording.manifest_id
+        assert base_manifest_id is not None
+        self.recording = self.store.add_observed_checkpoint(
+            self.session_id,
+            base_manifest_id=base_manifest_id,
+            files=[self._payload(state) for state in updates],
+            removed_paths=[
+                change.from_path or change.path for change in changes
+                if change.kind in {"deleted", "renamed"}
+            ],
+            skipped=skips,
+            partial=partial,
+            observed_at=observed_at,
+            renames={change.path: change.from_path for change in changes if change.from_path},
+            observed_paths=sorted(
+                {change.path for change in changes}
+                | {change.from_path for change in changes if change.from_path}
+            ),
+        )
+        self._recorded_skips, self._recorded_partial = skips, partial
+        return self.recording.id
 
     def _source_reason(self, state: FileState) -> str | None:
         if state.text is None:
@@ -594,34 +815,44 @@ class SpectateEngine:
         return added, modified, removed
 
     def _emit_change(
-        self,
-        kind: str,
-        path: str,
-        previous: FileState | None,
-        current: FileState | None,
-        *,
-        from_path: str | None = None,
+        self, change: ObservedChange, observed_at: datetime, replay_record_id: str | None
     ) -> None:
+        if self.review_only:
+            return
+        kind, path = change.kind, change.path
+        previous, current = change.previous, change.current
         before_text = previous.text if previous else ""
         after_text = current.text if current else ""
-        public_ranges, old_ranges, new_ranges = _changed_ranges(before_text, after_text)
+        source_reason = self._source_reason(current) if current is not None else None
+        prior_reason = self._source_reason(previous) if previous is not None else None
+        diff_reason = source_reason or prior_reason
+        if not diff_reason and sum(
+            state.file_node.line_count for state in (previous, current) if state is not None
+        ) > max(10_000, self.limits.max_diff_lines):
+            diff_reason = "max_diff_lines"
+
+        public_ranges, old_ranges, new_ranges = _changed_ranges(
+            before_text, after_text
+        ) if diff_reason is None else ([], [], [])
         affected = {
             symbol.id
-            for symbol in (previous.symbols if previous is not None else [])
-            if _overlaps(symbol, old_ranges)
+            for symbol in (previous.symbols if previous else [])
+            if _overlaps(symbol, old_ranges) or kind == "deleted"
         }
         if current is not None:
             affected.update(
                 symbol.id for symbol in current.symbols if _overlaps(symbol, new_ranges)
             )
-        if kind == "deleted" and previous is not None:
-            affected.update(symbol.id for symbol in previous.symbols)
-        parse_error = current.file_node.parse_error if current is not None else None
+        parse_error = current.file_node.parse_error if current else None
+        parsed = current.parsed if current else bool(previous and previous.parsed)
+        parse_ok = parse_error is None if parsed else None
+        identity = replay_record_id or f"{self.session_id}:{self.sequence + 1}"
+        event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{identity}:{path}"))
         self._emit(
             "file_changed",
             path=path,
             kind=kind,
-            from_path=from_path,
+            from_path=change.from_path,
             to_path=path if kind == "renamed" else None,
             previous_sha256=previous.sha256 if previous else None,
             new_sha256=current.sha256 if current else None,
@@ -629,11 +860,13 @@ class SpectateEngine:
             changed_line_ranges=public_ranges,
             affected_file_ids=[f"file:{path}"],
             affected_symbol_ids=sorted(affected),
-            parse_ok=current is None or parse_error is None,
+            parse_ok=parse_ok,
             parse_error=parse_error,
+            event_id=event_id,
+            observed_at=observed_at.isoformat(),
+            replay_record_id=replay_record_id,
         )
         if current is not None:
-            source_reason = self._source_reason(current)
             self._emit(
                 "source",
                 path=path,
@@ -642,71 +875,21 @@ class SpectateEngine:
                 complete=source_reason is None,
                 skipped_reason=source_reason,
             )
-            if source_reason is None and (previous is None or previous.text is not None):
-                diff_text, hunks, truncated = _diff_hunks(
-                    previous.text if previous else "",
-                    current.text,
-                    from_path or path,
-                    path,
-                    self.limits.max_diff_lines,
-                )
-                self._emit(
-                    "diff",
-                    path=path,
-                    base="previous stable snapshot",
-                    base_sha256=previous.sha256 if previous else None,
-                    new_sha256=current.sha256,
-                    hunks=hunks,
-                    text=diff_text,
-                    truncated=truncated,
-                    skipped_reason="max_diff_lines" if truncated else None,
-                )
-            else:
-                self._emit(
-                    "diff",
-                    path=path,
-                    base="previous stable snapshot",
-                    base_sha256=previous.sha256 if previous else None,
-                    new_sha256=current.sha256,
-                    hunks=[],
-                    text="",
-                    truncated=False,
-                    skipped_reason=source_reason or "previous_non_utf8",
-                )
-        else:
-            diff_text, hunks, truncated = _diff_hunks(
-                previous.text if previous and previous.text is not None else "",
-                "",
-                from_path or path,
-                path,
-                self.limits.max_diff_lines,
-            )
-            self._emit(
-                "diff",
-                path=path,
-                base="previous stable snapshot",
-                base_sha256=previous.sha256 if previous else None,
-                new_sha256=None,
-                hunks=hunks,
-                text=diff_text,
-                truncated=truncated,
-                skipped_reason="max_diff_lines" if truncated else None,
-            )
+        diff_text, hunks, truncated = ("", [], False) if diff_reason else _diff_hunks(
+            before_text, after_text, change.from_path or path, path, self.limits.max_diff_lines,
+        )
+        self._emit(
+            "diff",
+            path=path,
+            base="previous stable snapshot",
+            base_sha256=previous.sha256 if previous else None,
+            new_sha256=current.sha256 if current else None,
+            hunks=hunks,
+            text=diff_text,
+            truncated=truncated or diff_reason == "max_diff_lines",
+            skipped_reason=diff_reason or ("max_diff_lines" if truncated else None),
+        )
         added, modified, removed = self._symbol_delta(previous, current)
-        changed_nodes = sorted(
-            {
-                f"file:{path}",
-                *affected,
-                *added,
-                *modified,
-                *removed,
-            }
-        )
-        kept = bool(
-            current is not None
-            and current.file_node.parse_error is not None
-            and current.symbols
-        )
         self._emit(
             "structure_update",
             path=path,
@@ -715,9 +898,9 @@ class SpectateEngine:
             added_symbol_ids=added,
             modified_symbol_ids=modified,
             removed_symbol_ids=removed,
-            changed_node_ids=changed_nodes,
-            kept_last_good_symbols=kept,
-            parse_ok=current is None or current.file_node.parse_error is None,
+            changed_node_ids=sorted({f"file:{path}", *affected, *added, *modified, *removed}),
+            kept_last_good_symbols=bool(current and parse_error and current.symbols),
+            parse_ok=parse_ok,
             parse_error=parse_error,
         )
         if current is not None:
@@ -731,104 +914,88 @@ class SpectateEngine:
                         rule="containing file content_sha256",
                     )
 
-    def _process_ready(self, ready: set[str], scan: ScanResult) -> None:
-        changed_any = False
-        blocked_deleted = sorted(
-            path for path in ready if path in self.blocked and path not in scan.files
-        )
-        deleted = sorted(path for path in ready if path in self.states and path not in scan.files)
-        created = sorted(path for path in ready if path not in self.states and path in scan.files)
-        modified = sorted(path for path in ready if path in self.states and path in scan.files)
-        created_reads: dict[str, ReadResult] = {}
-        for path in [*created, *modified]:
-            try:
-                created_reads[path] = self._stable_read(path)
-            except SpectateError as exc:
-                marker = scan.files.get(path)
-                if str(exc) == "unstable_write":
-                    self.pending[path] = PendingChange(marker, self.clock())
-                    continue
-                self.blocked[path] = marker
-                self.blocked_reasons[path] = str(exc)
-                self.pending.pop(path, None)
-                self._watch_error(str(exc), "stable_read", path=path, skipped_count=1)
-                changed_any = True
-
-        for path in blocked_deleted:
-            self.pending.pop(path, None)
-            self.blocked.pop(path, None)
-            self.blocked_reasons.pop(path, None)
-            changed_any = True
-
-        rename_pairs: list[tuple[str, str]] = []
-        unmatched_created = set(created_reads).intersection(created)
-        unmatched_deleted = set(deleted)
-        for old_path in deleted:
-            old = self.states[old_path]
-            matches = sorted(
-                path
-                for path in unmatched_created
-                if created_reads[path].key.device == old.stat_key.device
-                and created_reads[path].key.inode == old.stat_key.inode
-            )
-            if not matches:
-                matches = sorted(
-                    path
-                    for path in unmatched_created
-                    if _sha256(created_reads[path].data) == old.sha256
-                )
-            if len(matches) == 1:
-                new_path = matches[0]
-                rename_pairs.append((old_path, new_path))
-                unmatched_created.remove(new_path)
-                unmatched_deleted.remove(old_path)
-
-        for old_path, new_path in rename_pairs:
-            previous = self.states.pop(old_path)
-            current = self._state_from_read(new_path, created_reads[new_path], previous)
-            self.states[new_path] = current
-            self._emit_change("renamed", new_path, previous, current, from_path=old_path)
-            changed_any = True
-            self.pending.pop(old_path, None)
-            self.pending.pop(new_path, None)
-            self.blocked.pop(old_path, None)
-            self.blocked.pop(new_path, None)
-            self.blocked_reasons.pop(old_path, None)
-            self.blocked_reasons.pop(new_path, None)
-
-        for path in sorted(unmatched_deleted):
-            previous = self.states.pop(path)
-            self._emit_change("deleted", path, previous, None)
-            changed_any = True
-            self.pending.pop(path, None)
-            self.blocked.pop(path, None)
-            self.blocked_reasons.pop(path, None)
-
-        for path in sorted(unmatched_created):
-            current = self._state_from_read(path, created_reads[path])
-            self.states[path] = current
-            self._emit_change("created", path, None, current)
-            changed_any = True
-            self.pending.pop(path, None)
-            self.blocked.pop(path, None)
-            self.blocked_reasons.pop(path, None)
-
-        for path in modified:
-            if path not in created_reads:
+    def _process_ready(self, ready: set[str], scan: ScanResult) -> bool:
+        deleted = {path for path in ready if path in self.states and path not in scan.files}
+        original_bytes = sum(len(state.data) for state in self.states.values())
+        total_bytes = original_bytes - sum(len(self.states[path].data) for path in deleted)
+        original_count = len(self.states)
+        file_count = original_count - len(deleted)
+        reads: dict[str, ReadResult] = {}
+        evidence_changed = False
+        for path in sorted(ready):
+            marker = scan.files.get(path)
+            if marker is None:
+                evidence_changed |= path in self.blocked
                 continue
-            previous = self.states[path]
-            current = self._state_from_read(path, created_reads[path], previous)
-            if current.sha256 == previous.sha256:
-                previous.stat_key = current.stat_key
-            else:
-                self.states[path] = current
-                self._emit_change("modified", path, previous, current)
-                changed_any = True
-            self.pending.pop(path, None)
-            self.blocked.pop(path, None)
-            self.blocked_reasons.pop(path, None)
-        if changed_any:
-            self._emit_relationship_update()
+            try:
+                read = self._stable_read(path, marker)
+                previous = self.states.get(path)
+                if previous is None and file_count >= self.limits.max_files:
+                    raise SpectateError("max_files")
+                previous_size = len(previous.data) if previous else 0
+                proposed_bytes = total_bytes + len(read.data) - previous_size
+                if proposed_bytes > self.limits.max_snapshot_bytes:
+                    raise SpectateError("max_snapshot_bytes")
+                total_bytes = proposed_bytes
+                file_count += int(previous is None)
+                reads[path] = read
+            except SpectateError as exc:
+                evidence_changed |= self.blocked_reasons.get(path) != str(exc)
+                self._block(path, marker, str(exc), "stable_read")
+
+        # Require a matching single-link filesystem identity and the same bytes.
+        # Matching content alone cannot distinguish a copy plus deletion.
+        new_paths = reads.keys() - self.states.keys()
+        candidates: dict[tuple[int, int], str] = {
+            (reads[path].key.device, reads[path].key.inode): path
+            for path in new_paths if reads[path].key.links == 1
+        }
+        changes: list[ObservedChange] = []
+        updates: list[FileState] = []
+        for old_path in sorted(deleted):
+            previous = self.states.pop(old_path)
+            self._unblock(old_path)
+            key = previous.stat_key
+            new_path = candidates.get((key.device, key.inode)) if key.links == 1 else None
+            if new_path is None or previous.data != reads[new_path].data:
+                changes.append(ObservedChange("deleted", old_path, previous, None))
+                continue
+            candidates.pop((key.device, key.inode))
+            current = self._state_from_read(new_path, reads.pop(new_path), previous)
+            self.states[new_path] = current
+            self._unblock(new_path)
+            updates.append(current)
+            changes.append(ObservedChange("renamed", new_path, previous, current, old_path))
+
+        for path in ready - scan.files.keys() - deleted:
+            self._unblock(path)
+        for path, read in reads.items():
+            previous_state = self.states.get(path)
+            was_unavailable = path in self.blocked or self.pending[path].prior_unknown
+            self._unblock(path)
+            evidence_changed |= was_unavailable
+            if previous_state is not None and read.data == previous_state.data:
+                previous_state.stat_key = read.key
+                continue
+            current = self._state_from_read(path, read, previous_state)
+            self.states[path] = current
+            updates.append(current)
+            if previous_state is not None or not was_unavailable:
+                changes.append(ObservedChange(
+                    "created" if previous_state is None else "modified",
+                    path, previous_state, current,
+                ))
+
+        for path, reason in self.blocked_reasons.items():
+            if (reason == "max_snapshot_bytes" and total_bytes < original_bytes) or (
+                reason == "max_files" and file_count < original_count
+            ):
+                self.blocked[path] = None
+        observed_at = datetime.now(UTC)
+        replay_record_id = self._persist_changes(scan, changes, updates, observed_at)
+        for change in changes:
+            self._emit_change(change, observed_at, replay_record_id)
+        return bool(changes or evidence_changed)
 
     def poll_once(self, now: float | None = None) -> bool:
         if not self.started or self.ended:
@@ -840,18 +1007,20 @@ class SpectateEngine:
             value = str(exc)
             if value.startswith("root_missing:"):
                 reason = value.split(":", 1)[1]
+                self._watch_error(f"root_{reason}", "scan_root", recoverable=False)
                 self._emit("root_missing", reason=reason)
                 self.stop(f"root_{reason}")
                 return False
             raise
+        issues = set(scan.issues)
         for issue in scan.issues:
-            self._watch_error(
-                issue.reason,
-                issue.operation,
-                path=issue.path,
-                recoverable=issue.recoverable,
-            )
-        omitted_count_changed = scan.omitted_count != self._last_omitted_count
+            if issue not in self.scan_issues:
+                self._watch_error(issue.reason, issue.operation, path=issue.path)
+        previous_issues = self.scan_issues
+        issues_changed = issues != previous_issues
+        self.scan_issues = issues
+        previous_omitted = self._last_omitted_count
+        omitted_count_changed = scan.omitted_count != previous_omitted
         if scan.omitted_count and omitted_count_changed:
             self._watch_error("max_files", "poll_scan", skipped_count=scan.omitted_count)
         self._last_omitted_count = scan.omitted_count
@@ -859,18 +1028,30 @@ class SpectateEngine:
         all_paths = set(self.states) | set(scan.files) | set(self.blocked)
         changed: dict[str, StatKey | None] = {}
         for path in all_paths:
+            if scan.issues and scan.unavailable(path):
+                continue
             current = scan.files.get(path)
             previous = self.states.get(path)
-            if previous is None or current is None or previous.stat_key != current:
-                if path in self.blocked and self.blocked[path] == current:
-                    continue
+            if path in self.blocked:
+                if current is not None and self.blocked[path] == current:
+                    if self.blocked_reasons[path] in _PERMANENT_READS:
+                        continue
+                    if observed_at < self.retry_after[path]:
+                        continue
+                changed[path] = current
+            elif previous is None or current is None or previous.stat_key != current:
                 changed[path] = current
         for path in set(self.pending) - set(changed):
             self.pending.pop(path, None)
         for path, marker in changed.items():
             candidate = self.pending.get(path)
             if candidate is None or candidate.marker != marker:
-                self.pending[path] = PendingChange(marker, observed_at)
+                prior_unknown = (candidate is not None and candidate.prior_unknown) or (
+                    path not in self.states and (
+                        previous_omitted > 0 or any(issue.covers(path) for issue in previous_issues)
+                    )
+                )
+                self.pending[path] = PendingChange(marker, observed_at, prior_unknown)
         quiet_seconds = self.limits.debounce_ms / 1000
         ready = {
             path
@@ -878,8 +1059,11 @@ class SpectateEngine:
             if observed_at - candidate.since >= quiet_seconds
         }
         if ready:
-            self._process_ready(ready, scan)
-        elif omitted_count_changed:
+            changed_any = self._process_ready(ready, scan)
+        else:
+            self._persist_changes(scan, [], [], datetime.now(UTC))
+            changed_any = False
+        if changed_any or omitted_count_changed or issues_changed:
             self._emit_relationship_update()
         return True
 
@@ -887,14 +1071,56 @@ class SpectateEngine:
         if not self.started or self.ended:
             return
         self.ended = True
-        self._emit("session_ended", reason=reason)
+        try:
+            if self.pending:
+                self._watch_error(
+                    "unsettled_changes_at_shutdown", "stop", skipped_count=len(self.pending)
+                )
+        finally:
+            if self.store is not None and self.recording is not None:
+                self.store.stop_session(self.session_id)
+        if self.sequence:
+            self._emit("session_ended", reason=reason)
 
     def run(self, stop_event: threading.Event) -> None:
-        self.start()
+        with _watch_lock(self.store, self.root):
+            if (
+                self.store is not None and self.observe_codex
+                and not self.new_recording and not self.resume_recording
+                and (previous := self.store.find_codex_watch(self.root)) is not None
+            ):
+                self._resume(previous)
+            self._run(stop_event)
+
+    def _run(self, stop_event: threading.Event) -> None:
         try:
-            while not stop_event.wait(self.limits.poll_ms / 1000):
+            self.start()
+            observer = (
+                ProjectCodexObserver(self.store, self.session_id, self.root)
+                if self.store is not None and self.observe_codex else None
+            )
+            interval = self.limits.poll_ms / 1000
+            idle_interval = max(interval, min(0.4, 4 * interval))
+            quiet_since = self.clock()
+            while not stop_event.wait(
+                idle_interval if self.clock() - quiet_since >= 1 else interval
+            ):
+                sequence = self.sequence
                 if not self.poll_once():
                     return
+                if observer is not None:
+                    observer.tick(self.clock())
+                if self.sequence != sequence or self.pending:
+                    quiet_since = self.clock()
+        except (OSError, ReplayStoreError, sqlite3.Error):
+            try:
+                self._watch_error("recording_unavailable", "record", recoverable=False)
+            except (OSError, ReplayStoreError, sqlite3.Error):
+                self._emit(
+                    "watch_error", reason="recording_unavailable", operation="record",
+                    recoverable=False, skipped_count=0,
+                )
+            raise
         finally:
             self.stop("stdin_closed_or_signal" if stop_event.is_set() else "stopped")
 
@@ -909,9 +1135,9 @@ def run_until_stdin_close_or_signal(engine: SpectateEngine) -> None:
 
     def monitor_stdin() -> None:
         try:
-            while sys.stdin.buffer.read(1):
+            while os.read(sys.stdin.fileno(), 4096):
                 pass
-        except (AttributeError, OSError):
+        except (AttributeError, OSError, ValueError):
             pass
         stop_event.set()
 

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 REPLAY_SCHEMA_VERSION = "replay-store-1.0"
 CAPTURE_SCHEMA_VERSION = "replay-capture-1.0"
 EXPORT_SCHEMA_VERSION = "replay-export-1.1"
+CODEX_ROLLOUT_PROVENANCE = "codex_rollout"
 
 
 class ReplayModel(BaseModel):
@@ -38,6 +39,64 @@ class RecordKind(StrEnum):
     CHECKPOINT = "checkpoint"
     GAP = "gap"
     UNSUPPORTED = "unsupported"
+
+
+class AgentRecordKind(StrEnum):
+    DECISION = "decision"
+
+
+class CodexActivity(StrEnum):
+    SESSION_STARTED = "session_started"
+    TURN_STARTED = "turn_started"
+    TURN_COMPLETED = "turn_completed"
+    TURN_INTERRUPTED = "turn_interrupted"
+    CONTEXT_COMPACTED = "context_compacted"
+    USER_PROMPT = "user_prompt"
+    AGENT_MESSAGE = "agent_message"
+    PLAN = "plan"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    EDIT_PATCH = "edit_patch"
+    TOKEN_USAGE = "token_usage"
+    ERROR = "error"
+
+
+class DecisionCategory(StrEnum):
+    PLAN = "plan"
+    IMPLEMENTATION = "implementation"
+    REVISED_APPROACH = "revised-approach"
+    TESTING = "testing"
+    COMPLETION = "completion"
+
+
+MAX_DECISION_FIELD_BYTES = 1024
+
+
+class AgentDecision(ReplayModel):
+    category: DecisionCategory = DecisionCategory.IMPLEMENTATION
+    objective: str
+    rationale: str | None = None
+    alternatives: list[str] = Field(default_factory=list, max_length=4)
+    expected_outcome: str | None = None
+
+    @field_validator("objective", "rationale", "expected_outcome")
+    @classmethod
+    def bounded_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or any(
+            ord(character) < 32 and character not in "\t\n\r" for character in value
+        ):
+            raise ValueError("provide non-empty text without control characters")
+        if len(value.encode("utf-8")) > MAX_DECISION_FIELD_BYTES:
+            raise ValueError(f"text must be at most {MAX_DECISION_FIELD_BYTES} UTF-8 bytes")
+        return value
+
+    @field_validator("alternatives")
+    @classmethod
+    def bounded_alternatives(cls, values: list[str]) -> list[str]:
+        return [cls.bounded_text(value) or "" for value in values]
 
 
 class AttributionStatus(StrEnum):
@@ -108,7 +167,8 @@ class CapturedFile(ReplayModel):
     content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size: int = Field(ge=0)
     mtime_ns: int = Field(ge=0)
-    parse_ok: bool
+    # Older manifests retain their Python parse metadata.
+    parse_ok: bool | None = None
     parse_error: str | None = None
 
     @field_validator("path")
@@ -224,17 +284,18 @@ class ReplayRecord(ReplayModel):
     source_identity: str
     source_offset: int = Field(ge=0)
     source_sequence: int | None = Field(default=None, ge=0)
-    record_type: RecordKind
+    record_type: RecordKind | AgentRecordKind
     captured_at: datetime
     source_timestamp: datetime | None = None
     timestamp_inferred: bool = Field(
         default=False,
-        description=(
-            "Captured time was inferred from a nearby event because the source timestamp "
-            "was absent."
-        ),
+        description="Captured time is a fallback because the source timestamp was absent.",
     )
     provenance: str
+    decision: AgentDecision | None = None
+    codex_session_id: str | None = None
+    codex_activity: CodexActivity | None = None
+    observed_at: datetime | None = None
     completeness: Completeness
     attribution_status: AttributionStatus
     turn_id: str | None = None
@@ -250,6 +311,8 @@ class ReplayRecord(ReplayModel):
     tool_input: object | None = None
     tool_response: object | None = None
     gap_reason: str | None = None
+    observed_renames: dict[str, str] = Field(default_factory=dict)
+    observed_paths: list[str] | None = None
     test_refs: list[str] = Field(default_factory=list)
     source_item_id: str | None = Field(
         default=None,
@@ -284,6 +347,39 @@ class ReplayRecord(ReplayModel):
         default=None,
         description="Typed labels for secret classes redacted from imported evidence.",
     )
+
+    @model_validator(mode="after")
+    def validate_decision_provenance(self) -> ReplayRecord:
+        if (self.record_type == AgentRecordKind.DECISION) != (self.decision is not None):
+            raise ValueError("only decision records carry a decision")
+        if self.decision is not None and (
+            self.provenance != "agent_stated"
+            or self.attribution_status != AttributionStatus.NOT_APPLICABLE
+            or self.manifest_id is not None
+            or self.before_manifest_id is not None
+            or self.after_manifest_id is not None
+            or self.test_refs
+            or self.tool_response is not None
+        ):
+            raise ValueError("a decision must be agent-stated without observation evidence")
+        return self
+
+    @model_validator(mode="after")
+    def validate_codex_provenance(self) -> ReplayRecord:
+        if (self.provenance == CODEX_ROLLOUT_PROVENANCE) != (self.codex_session_id is not None):
+            raise ValueError("Codex rollout records require an explicit Codex session ID")
+        if self.codex_activity is not None and self.codex_session_id is None:
+            raise ValueError("only Codex rollout records carry Codex activity")
+        if self.codex_session_id is not None and (
+            self.observed_at is None
+            or self.attribution_status not in {AttributionStatus.UNKNOWN,
+                                               AttributionStatus.NOT_APPLICABLE}
+            or any((self.manifest_id, self.before_manifest_id, self.after_manifest_id))
+            or self.test_refs
+            or (self.prompt_text is not None and self.codex_activity != CodexActivity.USER_PROMPT)
+        ):
+            raise ValueError("Codex rollout activity must be separate from observation evidence")
+        return self
 
 
 class TestCounts(ReplayModel):
@@ -342,6 +438,7 @@ class ChangedFileView(ReplayModel):
     before_sha256: str | None = None
     after_sha256: str | None = None
     unified_diff: str | None = None
+    renamed_from: str | None = None
     derived_from: Literal["recorded_patch"] | None = None
     file_state: Literal[
         "recorded", "reconstructed_from_current_checkout_unverified", "unknown"
@@ -351,6 +448,8 @@ class ChangedFileView(ReplayModel):
     ] | None = None
     before_text: str | None = None
     after_text: str | None = None
+    lines_added: int | None = Field(default=None, ge=0)
+    lines_removed: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def honest_reconstruction(self) -> ChangedFileView:
@@ -418,7 +517,13 @@ class ChangedSymbolView(ReplayModel):
 class TimelineEntry(ReplayModel):
     sequence: int
     record_id: str
-    record_type: RecordKind
+    record_type: RecordKind | AgentRecordKind
+    provenance: str | None = None
+    decision: AgentDecision | None = None
+    codex_session_id: str | None = None
+    codex_activity: CodexActivity | None = None
+    source_timestamp: datetime | None = None
+    observed_at: datetime | None = None
     captured_at: datetime
     timestamp_inferred: bool = False
     completeness: Completeness
@@ -439,7 +544,7 @@ class CheckpointFileView(ReplayModel):
     content_sha256: str
     size: int
     text: str
-    parse_ok: bool
+    parse_ok: bool | None = None
     parse_error: str | None = None
 
 

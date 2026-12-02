@@ -59,8 +59,8 @@ function createLayoutBSpectateEvents(): SpectateEvent[] {
   ];
 }
 
-describe('Layout B: Deeply nested subfolders with no Python files in root', () => {
-  it('does not show root as empty, reports total Python files across folders in status line, and groups files by nested folder', async () => {
+describe('Layout B: Deeply nested subfolders with no text files in root', () => {
+  it('does not show root as empty, reports total text files across folders in status line, and groups files by nested folder', async () => {
     let state = EMPTY_LIVE_SPECTATE_STATE;
     for (const evt of createLayoutBSpectateEvents()) {
       state = reduceLiveSpectate(state, evt);
@@ -84,10 +84,10 @@ describe('Layout B: Deeply nested subfolders with no Python files in root', () =
 
     // Folder with only subfolders is not shown as empty
     expect(screen.queryByText(/No files recorded/i)).toBeNull();
-    expect(screen.queryByText(/No Python files found/i)).toBeNull();
+    expect(screen.queryByText(/No eligible text files found/i)).toBeNull();
 
-    // Status line reports total Python files across folders
-    expect(screen.getByText('Watching 3 Python files in 3 folders')).toBeDefined();
+    // Status line reports total text files across folders
+    expect(screen.getByText('Watching 3 text files in 3 folders')).toBeDefined();
 
     // Nested folders appear as folder groups
     expect(screen.getByText('outer/')).toBeDefined();

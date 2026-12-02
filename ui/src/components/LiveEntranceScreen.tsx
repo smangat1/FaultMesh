@@ -157,9 +157,9 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
               />
               <span>
                 {filesCount === 0
-                  ? '0 Python files found'
+                  ? '0 eligible text files found'
                   : isLive
-                  ? `Watching ${filesCount} Python ${filesCount === 1 ? 'file' : 'files'} (saved changes update live)`
+                  ? `Watching ${filesCount} text ${filesCount === 1 ? 'file' : 'files'} (saved changes update live)`
                   : 'Spectate stopped'}
               </span>
             </div>
@@ -229,12 +229,12 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
               }}
             >
               {filesCount === 0
-                ? 'FaultMesh requires a folder containing Python code (.py files).'
+                ? 'Choose a folder containing eligible text files.'
                 : 'Select a mode to inspect live project structure, browse files, or review changes on disk.'}
             </p>
           </div>
 
-          {/* If 0 Python files found: Honest Clear Message & Pick Another Folder */}
+          {/* If 0 eligible text files found: Honest Clear Message & Pick Another Folder */}
           {filesCount === 0 ? (
             <div
               data-testid="no-python-files-banner"
@@ -277,7 +277,7 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
                     margin: '0 0 6px 0',
                   }}
                 >
-                  No Python files found
+                  No eligible text files found
                 </h2>
                 <p
                   style={{
@@ -287,7 +287,7 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
                     lineHeight: '1.5',
                   }}
                 >
-                  No Python files found in this folder. Pick the folder that contains your .py code.
+                  No eligible text files found in this folder. Choose another project folder.
                 </p>
               </div>
 
@@ -446,7 +446,7 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
                     padding: '3px 10px',
                   }}
                 >
-                  <span>{filesCount} Python {filesCount === 1 ? 'file' : 'files'}, {nodesCount} nodes</span>
+                  <span>{filesCount} text {filesCount === 1 ? 'file' : 'files'}, {nodesCount} nodes</span>
                 </div>
               </button>
 
@@ -544,7 +544,7 @@ export const LiveEntranceScreen: React.FC<LiveEntranceScreenProps> = ({
                     padding: '3px 10px',
                   }}
                 >
-                  <span>{filesCount} Python {filesCount === 1 ? 'file' : 'files'}, last saved {lastSavedText}</span>
+                  <span>{filesCount} text {filesCount === 1 ? 'file' : 'files'}, last saved {lastSavedText}</span>
                 </div>
               </button>
 

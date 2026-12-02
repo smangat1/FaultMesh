@@ -40,9 +40,8 @@ describe('Real-project-first Startup Screen', () => {
     render(<App />);
 
     expect(screen.getByRole('heading', { level: 1, name: 'FaultMesh' })).toBeDefined();
-    expect(
-      screen.getByText(/Recorded coding sessions found on this machine/i)
-    ).toBeDefined();
+    expect(screen.getByRole('textbox', { name: 'Search recorded sessions' })).toBeDefined();
+    expect(screen.queryByTestId('first-use-tip-overlay')).toBeNull();
 
     const selectBtn = screen.getByRole('button', { name: /select project/i });
     expect(selectBtn).toBeDefined();

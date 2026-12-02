@@ -26,9 +26,18 @@ export type RecordKind =
   | 'pre_tool'
   | 'post_tool'
   | 'checkpoint'
+  | 'decision'
   | 'gap'
   | 'unsupported'
   | (string & {});
+
+export interface AgentDecision {
+  category: 'plan' | 'implementation' | 'revised-approach' | 'testing' | 'completion';
+  objective: string;
+  rationale: string | null;
+  alternatives: string[];
+  expected_outcome: string | null;
+}
 
 export type TestState =
   | 'pass'
@@ -123,6 +132,12 @@ export interface ReplayRecord {
   source_timestamp: string | null;
   timestamp_inferred?: boolean;
   provenance: string;
+  decision?: AgentDecision | null;
+  codex_session_id?: string | null;
+  codex_activity?: 'session_started' | 'turn_started' | 'turn_completed' | 'turn_interrupted'
+    | 'context_compacted' | 'user_prompt' | 'agent_message' | 'plan' | 'tool_call'
+    | 'tool_result' | 'edit_patch' | 'error' | 'token_usage' | null;
+  observed_at?: string | null;
   completeness: Completeness;
   attribution_status: AttributionStatus;
   turn_id: string | null;
@@ -153,7 +168,7 @@ export interface CapturedFile {
   content_sha256: string;
   size: number;
   mtime_ns: number;
-  parse_ok: boolean;
+  parse_ok: boolean | null;
   parse_error: string | null;
 }
 
@@ -171,11 +186,14 @@ export interface ChangedFileView {
   before_sha256: string | null;
   after_sha256: string | null;
   unified_diff: string | null;
+  renamed_from?: string | null;
   derived_from?: 'recorded_patch' | null;
   file_state?: 'recorded' | 'reconstructed_from_current_checkout_unverified' | 'unknown';
   reconstruction_label?: 'reconstructed from current checkout (unverified)' | null;
   before_text?: string | null;
   after_text?: string | null;
+  lines_added?: number | null;
+  lines_removed?: number | null;
 }
 
 export interface TranscriptSpan {
@@ -236,6 +254,8 @@ export interface TimelineEntry {
   sequence: number;
   record_id: string;
   record_type: RecordKind;
+  provenance?: string | null;
+  decision?: AgentDecision | null;
   captured_at: string;
   timestamp_inferred?: boolean;
   completeness: Completeness;

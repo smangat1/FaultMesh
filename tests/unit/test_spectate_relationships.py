@@ -33,6 +33,7 @@ def make_engine(
         sink=records.append,
         clock=clock,
         sleeper=clock.advance,
+        python_structure=True,
     )
 
 

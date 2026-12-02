@@ -6,8 +6,10 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from faultmesh.replay.models import (
@@ -19,42 +21,86 @@ from faultmesh.replay.models import (
     SnapshotManifest,
 )
 from faultmesh.replay.privacy import is_secret_like_path
-from faultmesh.structure.index import index_python_bytes
 
 IGNORED_DIRECTORIES = {
+    ".codex",
     ".faultmesh",
+    ".faultmesh-v1",
     ".git",
+    ".gradle",
     ".hg",
     ".mypy_cache",
+    ".next",
+    ".nuxt",
     ".pytest_cache",
     ".ruff_cache",
     ".svn",
     ".tox",
     ".venv",
+    ".yarn",
     "__pycache__",
+    "bower_components",
     "build",
     "coverage",
     "dist",
+    "dist-ssr",
     "htmlcov",
     "node_modules",
+    "site-packages",
     "target",
     "vendor",
 }
-SOURCE_EXTENSIONS = {
-    ".c",
-    ".cc",
-    ".cpp",
-    ".go",
-    ".java",
-    ".js",
-    ".jsx",
-    ".kt",
-    ".rb",
-    ".rs",
-    ".swift",
-    ".ts",
-    ".tsx",
+ARTIFACT_SUFFIXES = {
+    ".a", ".class", ".dll", ".dylib", ".exe", ".jar", ".o", ".obj", ".pyc", ".pyo", ".so",
+    ".swo", ".swp", ".tmp",
 }
+ARTIFACT_NAMES = {
+    ".coverage", ".ds_store", "replay.sqlite3", "replay.sqlite3-shm",
+    "replay.sqlite3-wal", "replay.sqlite3-journal",
+}
+CREDENTIAL_NAMES = {".git-credentials", ".netrc", ".npmrc", ".pypirc"}
+_BINARY_CONTROLS = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
+_CODEX_ROLLOUT = re.compile(
+    r"rollout-.*-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?:\.zst)?"
+)
+_REPLAY_DOCUMENT = re.compile(
+    rb'\A(?:\xef\xbb\xbf)?\s*\{\s*"schema_version"\s*:\s*"'
+    rb'(?:replay-(?:capture|export|store|decision-receipt|codex-ingestion|live-context|record-page)'
+    rb'|spectate)-'
+)
+
+
+def text_skip_reason(data: bytes) -> SkipReason | None:
+    if _REPLAY_DOCUMENT.match(data):
+        return SkipReason.IGNORED_ARTIFACT
+    if _BINARY_CONTROLS.search(data):
+        return SkipReason.BINARY
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return SkipReason.NON_UTF8
+    return None
+
+
+@lru_cache(maxsize=16_384)
+def file_skip_reason(relative: str) -> SkipReason | None:
+    path = Path(relative)
+    if any(part.lower() in IGNORED_DIRECTORIES for part in path.parts[:-1]):
+        return SkipReason.IGNORED_DIRECTORY
+    if is_secret_like_path(relative) or path.name.lower() in CREDENTIAL_NAMES:
+        return SkipReason.SECRET_LIKE_NAME
+    if (
+        path.name.lower() in ARTIFACT_NAMES
+        or path.suffix.lower() in ARTIFACT_SUFFIXES
+        or _CODEX_ROLLOUT.fullmatch(path.name.lower())
+        or path.name.endswith("~")
+    ):
+        return SkipReason.IGNORED_ARTIFACT
+    return None
+
+
+def is_replay_store(path: Path) -> bool:
+    return (path / "replay.sqlite3").is_file() and (path / "objects").is_dir()
 
 
 @dataclass(frozen=True)
@@ -67,12 +113,36 @@ def root_identity(root: Path) -> str:
     return hashlib.sha256(os.fsencode(root.resolve(strict=True))).hexdigest()
 
 
-def _read_stable(path: Path, max_bytes: int) -> tuple[bytes, int] | str:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+def _open_project_file(root: Path, relative: str, flags: int) -> int:
+    parts = relative.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("unsafe project-relative path")
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(root, directory_flags)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, directory_flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+    path = root.joinpath(*parts)
+    if any(candidate.is_symlink() for candidate in (path, *path.parents) if candidate != root):
+        raise OSError("symlink")
+    if path.resolve(strict=True) != path:
+        raise OSError("unsafe path")
+    return os.open(path, flags)
+
+
+def read_stable_file(
+    root: Path, relative: str, max_bytes: int
+) -> tuple[bytes, os.stat_result] | str:
+    """Read a bounded regular file once and reject changes during the read."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = _open_project_file(root, relative, flags)
     except OSError as exc:
         return type(exc).__name__
     try:
@@ -91,15 +161,29 @@ def _read_stable(path: Path, max_bytes: int) -> tuple[bytes, int] | str:
             remaining -= len(chunk)
         data = b"".join(chunks)
         after = os.fstat(descriptor)
-        before_key = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-        after_key = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        before_key = (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        after_key = (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
         if before_key != after_key:
             return "changed_during_read"
         if len(data) > max_bytes:
             return "file_too_large"
-        return data, after.st_mtime_ns
+        return data, after
+    except OSError as exc:
+        return type(exc).__name__
     finally:
         os.close(descriptor)
+
+
+def capture_file_payload(
+    relative: str, data: bytes, mtime_ns: int, *, digest: str | None = None
+) -> CaptureFilePayload:
+    return CaptureFilePayload(
+        path=relative,
+        content_sha256=digest or hashlib.sha256(data).hexdigest(),
+        size=len(data),
+        mtime_ns=mtime_ns,
+        content_base64=base64.b64encode(data).decode("ascii"),
+    )
 
 
 def _manifest_id(files: list[CapturedFile], skipped: list[SkippedPath], partial: bool) -> str:
@@ -112,27 +196,70 @@ def _manifest_id(files: list[CapturedFile], skipped: list[SkippedPath], partial:
     return f"manifest:{hashlib.sha256(encoded).hexdigest()}"
 
 
+def snapshot_from_payloads(
+    payloads: list[CaptureFilePayload], skipped: list[SkippedPath], partial: bool
+) -> CapturedSnapshot:
+    payloads.sort(key=lambda item: item.path)
+    skipped.sort(key=lambda item: (item.path, str(item.reason)))
+    files = [
+        CapturedFile(
+            path=item.path,
+            content_sha256=item.content_sha256,
+            size=item.size,
+            mtime_ns=item.mtime_ns,
+        )
+        for item in payloads
+    ]
+    manifest = SnapshotManifest(
+        id=_manifest_id(files, skipped, partial),
+        files=files,
+        skipped=skipped,
+        partial=partial,
+    )
+    return CapturedSnapshot(manifest=manifest, payloads=payloads)
+
+
 def capture_snapshot(root: Path | str, limits: CaptureLimits | None = None) -> CapturedSnapshot:
     selected = Path(root).resolve(strict=True)
     if not selected.is_dir():
         raise ValueError("selected replay root must be a directory")
     active_limits = limits or CaptureLimits()
-    files: list[CapturedFile] = []
     payloads: list[CaptureFilePayload] = []
     skipped: list[SkippedPath] = []
     total_bytes = 0
     partial = False
 
-    for current, dirs, names in os.walk(selected, topdown=True, followlinks=False):
+    def record_walk_error(error: OSError) -> None:
+        nonlocal partial
+        path = Path(error.filename) if error.filename else selected
+        skipped.append(
+            SkippedPath(
+                path=path.relative_to(selected).as_posix(),
+                reason=SkipReason.READ_ERROR,
+                detail=type(error).__name__,
+            )
+        )
+        partial = True
+
+    for current, dirs, names in os.walk(
+        selected, topdown=True, onerror=record_walk_error, followlinks=False
+    ):
         current_path = Path(current)
         kept: list[str] = []
+        in_store = is_replay_store(current_path)
         for name in sorted(dirs):
             path = current_path / name
             relative = path.relative_to(selected).as_posix()
-            if name in IGNORED_DIRECTORIES:
-                skipped.append(SkippedPath(path=relative, reason=SkipReason.IGNORED_DIRECTORY))
-            elif path.is_symlink():
+            if path.is_symlink():
                 skipped.append(SkippedPath(path=relative, reason=SkipReason.SYMLINK))
+            elif is_secret_like_path(relative):
+                skipped.append(SkippedPath(path=relative, reason=SkipReason.SECRET_LIKE_NAME))
+            elif (
+                name.lower() in IGNORED_DIRECTORIES
+                or (in_store and name == "objects")
+                or is_replay_store(path)
+            ):
+                skipped.append(SkippedPath(path=relative, reason=SkipReason.IGNORED_DIRECTORY))
             else:
                 kept.append(name)
         dirs[:] = kept
@@ -143,19 +270,14 @@ def capture_snapshot(root: Path | str, limits: CaptureLimits | None = None) -> C
             if path.is_symlink():
                 skipped.append(SkippedPath(path=relative, reason=SkipReason.SYMLINK))
                 continue
-            if is_secret_like_path(name):
-                skipped.append(SkippedPath(path=relative, reason=SkipReason.SECRET_LIKE_NAME))
+            if (skip_reason := file_skip_reason(relative)) is not None:
+                skipped.append(SkippedPath(path=relative, reason=skip_reason))
                 continue
-            if path.suffix.lower() in SOURCE_EXTENSIONS:
-                skipped.append(SkippedPath(path=relative, reason=SkipReason.NON_PYTHON_SOURCE))
-                continue
-            if path.suffix.lower() != ".py":
-                continue
-            if len(files) >= active_limits.max_files:
+            if len(payloads) >= active_limits.max_files:
                 skipped.append(SkippedPath(path=relative, reason=SkipReason.FILE_LIMIT))
                 partial = True
                 continue
-            result = _read_stable(path, active_limits.max_file_bytes)
+            result = read_stable_file(selected, relative, active_limits.max_file_bytes)
             if isinstance(result, str):
                 reason = {
                     "changed_during_read": SkipReason.CHANGED_DURING_READ,
@@ -164,50 +286,16 @@ def capture_snapshot(root: Path | str, limits: CaptureLimits | None = None) -> C
                 skipped.append(SkippedPath(path=relative, reason=reason, detail=result))
                 partial = True
                 continue
-            data, mtime_ns = result
-            if b"\x00" in data:
-                skipped.append(SkippedPath(path=relative, reason=SkipReason.BINARY))
-                partial = True
-                continue
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError:
-                skipped.append(SkippedPath(path=relative, reason=SkipReason.NON_UTF8))
-                partial = True
+            data, details = result
+            if (skip_reason := text_skip_reason(data)) is not None:
+                skipped.append(SkippedPath(path=relative, reason=skip_reason))
+                partial = partial or skip_reason != SkipReason.IGNORED_ARTIFACT
                 continue
             if total_bytes + len(data) > active_limits.max_snapshot_bytes:
                 skipped.append(SkippedPath(path=relative, reason=SkipReason.SNAPSHOT_LIMIT))
                 partial = True
                 continue
-            digest = hashlib.sha256(data).hexdigest()
-            file_node, _symbols, parse_error = index_python_bytes(relative, data)
-            captured = CapturedFile(
-                path=relative,
-                content_sha256=digest,
-                size=len(data),
-                mtime_ns=mtime_ns,
-                parse_ok=parse_error is None,
-                parse_error=file_node.parse_error,
-            )
-            files.append(captured)
-            payloads.append(
-                CaptureFilePayload(
-                    path=relative,
-                    content_sha256=digest,
-                    size=len(data),
-                    mtime_ns=mtime_ns,
-                    content_base64=base64.b64encode(data).decode("ascii"),
-                )
-            )
+            payloads.append(capture_file_payload(relative, data, details.st_mtime_ns))
             total_bytes += len(data)
 
-    files.sort(key=lambda item: item.path)
-    payloads.sort(key=lambda item: item.path)
-    skipped.sort(key=lambda item: (item.path, str(item.reason)))
-    manifest = SnapshotManifest(
-        id=_manifest_id(files, skipped, partial),
-        files=files,
-        skipped=skipped,
-        partial=partial,
-    )
-    return CapturedSnapshot(manifest=manifest, payloads=payloads)
+    return snapshot_from_payloads(payloads, skipped, partial)

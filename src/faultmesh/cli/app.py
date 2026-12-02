@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, cast
 
 import typer
+from pydantic import ValidationError
 
 from faultmesh import __version__
 from faultmesh.analysis import ProjectAnalyzer
@@ -35,6 +37,8 @@ from faultmesh.project_runner.replay import open_run_store
 from faultmesh.replay.adapter import capture_hook_event
 from faultmesh.replay.chapters import ChapterProposalBatch
 from faultmesh.replay.claims import ClaimBatch
+from faultmesh.replay.code_understanding import CodeSelection, SelectionUnavailable, explain_code
+from faultmesh.replay.codex_live import CodexFollower
 from faultmesh.replay.evaluation import EvaluationInput, EvaluationReport, evaluate_file
 from faultmesh.replay.history_discovery import (
     HistoryTool,
@@ -47,6 +51,8 @@ from faultmesh.replay.history_import import import_history_session
 from faultmesh.replay.history_prompts import list_history_prompts
 from faultmesh.replay.history_search import refresh_history_search_index, search_history
 from faultmesh.replay.ingest import ingest_jsonl
+from faultmesh.replay.live_context import live_context
+from faultmesh.replay.live_review import live_changes, live_file, live_prompt_anchors
 from faultmesh.replay.llama_server import LlamaServer
 from faultmesh.replay.model_manager import (
     MODEL_REGISTRY,
@@ -56,7 +62,13 @@ from faultmesh.replay.model_manager import (
     model_status,
     save_model_settings,
 )
-from faultmesh.replay.models import CaptureEnvelope, ReplayExport
+from faultmesh.replay.models import (
+    AgentDecision,
+    CaptureEnvelope,
+    DecisionCategory,
+    ReplayExport,
+    SessionStatus,
+)
 from faultmesh.replay.narration import (
     MODEL_PRESETS,
     LocalNarrationWorker,
@@ -74,7 +86,7 @@ from faultmesh.replay.narration_runner import (
     summarize_selection_on_demand,
 )
 from faultmesh.replay.revert_plan import build_revert_plan
-from faultmesh.replay.store import ReplayStore, default_replay_root
+from faultmesh.replay.store import ReplayStore, ReplayStoreError, default_replay_root
 from faultmesh.replay.thread_history_import import thread_history_smoke_summary
 from faultmesh.replay.views import (
     export_session,
@@ -384,6 +396,107 @@ def _replay_store_path(value: Path | None) -> Path:
     return value.expanduser().resolve() if value is not None else default_replay_root()
 
 
+@app.command("observe-codex")
+def observe_codex(
+    session_id: Annotated[str, typer.Argument(help="Active FaultMesh recording ID.")],
+    codex_session_id: Annotated[str, typer.Argument(help="Exact Codex thread UUID.")],
+    rollout: Annotated[
+        Path | None, typer.Option(help="Override the exact-ID lookup in the Codex sessions folder.")
+    ] = None,
+    store: Annotated[Path | None, typer.Option(help="Replay store used by the watcher.")] = None,
+    once: Annotated[bool, typer.Option(help="Drain complete records and exit.")] = False,
+    poll_ms: Annotated[int, typer.Option(min=50, max=10_000)] = 250,
+) -> None:
+    """Persist public Codex activity alongside an active project's file observations."""
+    try:
+        with ReplayStore(_replay_store_path(store), existing_only=True) as replay_store:
+            follower = CodexFollower(replay_store, session_id, codex_session_id, rollout)
+            last_status = None
+            while True:
+                result = follower.poll()
+                status = (result.partial_tail, result.unavailable, result.exhausted)
+                receipt = {
+                    "schema_version": "replay-codex-ingestion-1.0",
+                    "session_id": session_id,
+                    "codex_session_id": codex_session_id,
+                    "committed": result.committed,
+                    "next_offset": result.next_offset,
+                    "partial_tail": result.partial_tail,
+                    "source_unavailable": result.unavailable,
+                    "storage_limit_reached": result.exhausted,
+                }
+                if result.committed or status != last_status:
+                    typer.echo(json.dumps(receipt))
+                if result.unavailable and result.next_offset == 0:
+                    raise ReplayStoreError("rollout unavailable; check --rollout and file access")
+                if result.exhausted or (once and not result.has_more):
+                    return
+                last_status = status
+                if not result.has_more:
+                    time.sleep(poll_ms / 1000)
+    except KeyboardInterrupt:
+        return
+    except KeyError:
+        typer.echo("Codex observation failed. Recording not found; check SESSION_ID and --store.",
+                   err=True)
+        raise typer.Exit(code=2) from None
+    except ReplayStoreError as exc:
+        typer.echo(f"Codex observation failed. {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except (OSError, sqlite3.Error):
+        typer.echo("Codex observation failed. Check rollout access and replay store availability.",
+                   err=True)
+        raise typer.Exit(code=2) from None
+
+
+@app.command("log-decision")
+def log_decision(
+    session_id: Annotated[str, typer.Argument(help="Active recording ID from the watcher.")],
+    objective: Annotated[str, typer.Argument(help="Intended action or objective.")],
+    category: Annotated[DecisionCategory, typer.Option()] = DecisionCategory.IMPLEMENTATION,
+    rationale: Annotated[str | None, typer.Option(help="Brief stated rationale.")] = None,
+    alternative: Annotated[
+        list[str] | None, typer.Option(help="Repeat for each alternative.")
+    ] = None,
+    expected_outcome: Annotated[str | None, typer.Option()] = None,
+    request_id: Annotated[str | None, typer.Option(help="Reuse this ID on retry.")] = None,
+    store: Annotated[Path | None, typer.Option(help="Replay store used by the watcher.")] = None,
+) -> None:
+    """Append an agent-stated decision to an active recording."""
+    try:
+        decision = AgentDecision(
+            objective=objective, category=category, rationale=rationale,
+            alternatives=alternative or [], expected_outcome=expected_outcome,
+        )
+        with ReplayStore(_replay_store_path(store), existing_only=True) as replay_store:
+            record = replay_store.log_decision(session_id, decision, request_id=request_id)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        field = ".".join(map(str, error["loc"]))
+        typer.echo(f"Decision could not be logged. {field}: {error['msg']}", err=True)
+        raise typer.Exit(code=2) from None
+    except ReplayStoreError as exc:
+        typer.echo(f"Decision could not be logged. {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except (OSError, sqlite3.Error) as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) or 0
+        message = (
+            "Replay store is busy; retry with the same --request-id."
+            if code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+            else "Check that --store points to a writable replay store."
+        )
+        typer.echo(f"Decision could not be logged. {message}", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(json.dumps({
+        "schema_version": "replay-decision-receipt-1.0",
+        "event_id": record.id,
+        "session_id": record.session_id,
+        "sequence": record.sequence,
+        "recorded_at": record.captured_at.isoformat(),
+        "provenance": record.provenance,
+    }))
+
+
 @app.command("replay-start")
 def replay_start(
     project: Annotated[Path, typer.Argument(exists=True, file_okay=False, resolve_path=True)],
@@ -471,10 +584,18 @@ def replay_stop(
 @app.command("replay-sessions")
 def replay_sessions(
     store: Annotated[Path | None, typer.Option(help="Local replay store root.")] = None,
+    saved_live: Annotated[bool, typer.Option(help="List completed project recordings.")] = False,
 ) -> None:
     """List local recording metadata without reading any Codex history."""
     try:
-        with ReplayStore(_replay_store_path(store)) as replay_store:
+        root = _replay_store_path(store)
+        if saved_live and not (root / "replay.sqlite3").is_file():
+            typer.echo("[]")
+            return
+        with ReplayStore(root, existing_only=saved_live) as replay_store:
+            if saved_live:
+                typer.echo(json.dumps(replay_store.saved_live_reviews()))
+                return
             sessions = replay_store.list_sessions()
     except Exception as exc:
         typer.secho(f"FaultMesh replay list failed: {exc}", fg=typer.colors.RED, err=True)
@@ -846,6 +967,102 @@ def replay_timeline(
             sort_keys=True,
         )
     )
+
+
+@app.command("replay-records")
+def replay_records(
+    session_id: Annotated[str, typer.Argument()],
+    after: Annotated[int, typer.Option(min=0, max=2**63 - 1, help="Last sequence read.")] = 0,
+    limit: Annotated[int, typer.Option(min=1, max=200)] = 50,
+    follow: Annotated[bool, typer.Option(help="Stream committed pages as they arrive.")] = False,
+    tail: Annotated[int | None, typer.Option(min=1, max=200)] = None,
+    before: Annotated[int | None, typer.Option(min=1, max=2**63 - 1)] = None,
+    store: Annotated[Path | None, typer.Option(help="Local replay store root.")] = None,
+) -> None:
+    """Read a page of committed records for incremental timeline consumers."""
+    if before is not None and (after or follow or tail is not None):
+        raise typer.BadParameter("--before cannot be combined with --after, --follow or --tail")
+    try:
+        with ReplayStore(_replay_store_path(store), existing_only=True) as replay_store:
+            if tail is not None:
+                after = max(after, replay_store.current_sequence(session_id) - tail)
+            first = True
+            while True:
+                records = (
+                    replay_store.records_before(session_id, before, limit=limit)
+                    if before is not None
+                    else replay_store.records_after(session_id, after, limit=limit)
+                )
+                payload: dict[str, object] = {
+                    "schema_version": "replay-record-page-1.0",
+                    "records": [record.model_dump(mode="json") for record in records],
+                }
+                if follow or before is not None:
+                    payload.update({
+                        "session_id": session_id,
+                        "after": after if before is None else (
+                            records[0].sequence - 1 if records else 0
+                        ),
+                        "changes": {
+                            record.sequence: [item.model_dump(mode="json") for item in changes]
+                            for record in records
+                            if (changes := live_changes(replay_store, record, line_counts=True))
+                        },
+                    })
+                if first and follow and tail is not None and after:
+                    # Recover prompt identity after a restart without projecting all older events.
+                    payload["prompts"] = live_prompt_anchors(replay_store, session_id, after)
+                if records or first or not follow:
+                    typer.echo(json.dumps(payload))
+                first = False
+                if not follow:
+                    return
+                if records:
+                    after = records[-1].sequence
+                elif replay_store.get_session(session_id).status == SessionStatus.STOPPED:
+                    # A final write may have committed between reading the page and status.
+                    if replay_store.current_sequence(session_id) <= after:
+                        return
+                else:
+                    time.sleep(.15)
+    except (KeyError, ReplayStoreError, OSError, sqlite3.Error):
+        typer.echo("FaultMesh replay records unavailable. Check the recording and store.", err=True)
+        raise typer.Exit(code=2) from None
+
+
+@app.command("replay-live-file")
+def replay_live_file(
+    session_id: Annotated[str, typer.Argument()],
+    sequence: Annotated[int, typer.Argument(min=1, max=2**63 - 1)],
+    file_path: Annotated[str, typer.Argument()],
+    store: Annotated[Path | None, typer.Option()] = None,
+) -> None:
+    """Read only the selected file's historical evidence from a committed checkpoint."""
+    try:
+        with ReplayStore(_replay_store_path(store), existing_only=True) as replay_store:
+            typer.echo(json.dumps(live_file(replay_store, session_id, sequence, file_path)))
+    except (KeyError, ReplayStoreError, OSError, sqlite3.Error):
+        typer.echo("Historical file evidence is unavailable.", err=True)
+        raise typer.Exit(code=2) from None
+
+
+@app.command("replay-live-context")
+def replay_live_context(
+    session_id: Annotated[str, typer.Argument()],
+    thread: Annotated[str | None, typer.Option(help="Select one Codex thread.")] = None,
+    store: Annotated[Path | None, typer.Option(help="Local replay store root.")] = None,
+) -> None:
+    """Read a compact, source-linked evidence packet from committed activity."""
+    try:
+        with ReplayStore(_replay_store_path(store), existing_only=True) as replay_store:
+            packet = live_context(replay_store, session_id, thread)
+    except KeyError:
+        typer.echo("FaultMesh live context failed. Recording not found.", err=True)
+        raise typer.Exit(code=2) from None
+    except (ReplayStoreError, OSError, sqlite3.Error):
+        typer.echo("Live context unavailable. Check the recording, thread and store.", err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(json.dumps(packet, ensure_ascii=False))
 
 
 @app.command("replay-checkpoint")
@@ -1273,6 +1490,31 @@ def replay_explain_step(
     )
 
 
+@app.command("replay-explain-code")
+def replay_explain_code(
+    selection_json: Annotated[str, typer.Argument(help="Recorded selection coordinates as JSON.")],
+    store: Annotated[Path | None, typer.Option(file_okay=False, resolve_path=True)] = None,
+    settings_file: Annotated[Path | None, typer.Option(dir_okay=False, resolve_path=True)] = None,
+    cache_dir: Annotated[Path | None, typer.Option(file_okay=False, resolve_path=True)] = None,
+) -> None:
+    """Explain one exact selection from captured historical bytes."""
+    try:
+        if len(selection_json.encode("utf-8")) > 8192:
+            raise ValueError("selection metadata exceeds its limit")
+        selection = CodeSelection.model_validate_json(selection_json)
+    except ValueError:
+        typer.echo(json.dumps({"event": "error", "message": "Invalid recorded code selection."}))
+        raise typer.Exit(code=2) from None
+    try:
+        explanation = explain_code(selection, _replay_store_path(store), settings_file, cache_dir)
+        answer: dict[str, object] = {"status": "explained", **explanation.model_dump(mode="json")}
+    except SelectionUnavailable as exc:
+        answer = {"status": "unavailable", "message": str(exc)}
+    except (RuntimeError, ReplayStoreError, sqlite3.Error, OSError, ValueError):
+        answer = {"status": "unavailable", "message": "Local explanation is unavailable."}
+    typer.echo(json.dumps({"event": "result", "code": answer}, ensure_ascii=False))
+
+
 @app.command("replay-summarize-selection")
 def replay_summarize_selection(
     session_id: Annotated[str, typer.Argument()],
@@ -1474,15 +1716,30 @@ def replay_demo() -> None:
 
 @app.command("spectate")
 def spectate_command(
-    watch_root: Annotated[Path, typer.Argument(exists=True, file_okay=False, resolve_path=True)],
-    max_files: Annotated[int, typer.Option(min=1)] = 2_000,
-    max_file_bytes: Annotated[int, typer.Option(min=1)] = 512 * 1024,
+    watch_root: Annotated[Path, typer.Argument(exists=True, file_okay=False, resolve_path=False)],
+    max_files: Annotated[int, typer.Option(min=1, max=100_000)] = 2_000,
+    max_file_bytes: Annotated[int, typer.Option(min=1, max=32 * 1024 * 1024)] = 512 * 1024,
     max_diff_lines: Annotated[int, typer.Option(min=1)] = 2_000,
     max_events_per_second: Annotated[int, typer.Option(min=1)] = 200,
     max_line_length: Annotated[int, typer.Option(min=1)] = 20_000,
     max_stdout_line_bytes: Annotated[int, typer.Option(min=512)] = 1024 * 1024,
     debounce_ms: Annotated[int, typer.Option(min=0)] = 250,
     poll_ms: Annotated[int, typer.Option(min=1)] = 100,
+    store: Annotated[
+        Path | None, typer.Option(help="Replay store for observed snapshots.")
+    ] = None,
+    max_snapshot_bytes: Annotated[int, typer.Option(min=1)] = 32 * 1024 * 1024,
+    max_store_bytes: Annotated[int, typer.Option(min=1)] = 512 * 1024 * 1024,
+    observe_codex: Annotated[
+        bool, typer.Option("--codex/--no-codex", help="Discover local Codex activity.")
+    ] = True,
+    resume_recording: Annotated[
+        str | None, typer.Option(help="Continue a watcher recording.")
+    ] = None,
+    new_recording: Annotated[bool, typer.Option(help="Start a fresh recording.")] = False,
+    review_only: Annotated[
+        bool, typer.Option(help="Read file changes through committed replay pages.")
+    ] = False,
     coverage: Annotated[
         Path | None,
         typer.Option(
@@ -1493,7 +1750,7 @@ def spectate_command(
         ),
     ] = None,
 ) -> None:
-    """Emit local-only stable Python source changes as newline-delimited JSON."""
+    """Record local UTF-8 file changes and stream settled observations as NDJSON."""
     defaults = default_limits()
     limits = defaults.model_copy(
         update={
@@ -1505,6 +1762,8 @@ def spectate_command(
             "max_stdout_line_bytes": max_stdout_line_bytes,
             "debounce_ms": debounce_ms,
             "poll_ms": poll_ms,
+            "max_snapshot_bytes": max_snapshot_bytes,
+            "max_store_bytes": max_store_bytes,
         }
     )
     evidence_hashes: dict[str, set[str]] = {}
@@ -1516,18 +1775,24 @@ def spectate_command(
             for observed in case.observation.symbols:
                 evidence_hashes.setdefault(observed.path, set()).add(observed.content_sha256)
     try:
-        engine = SpectateEngine(
-            watch_root,
-            limits=limits,
-            sink=stdout_sink,
-            evidence_hashes=evidence_hashes,
-        )
-        typer.echo(
-            f"FaultMesh spectate watching {watch_root.name}; no tests are rerun.",
-            err=True,
-        )
-        run_until_stdin_close_or_signal(engine)
-    except (OSError, SpectateError, ValueError) as exc:
+        with ReplayStore(_replay_store_path(store)) as replay_store:
+            engine = SpectateEngine(
+                watch_root,
+                limits=limits,
+                sink=stdout_sink,
+                evidence_hashes=evidence_hashes,
+                store=replay_store,
+                observe_codex=observe_codex,
+                resume_recording=resume_recording,
+                new_recording=new_recording,
+                review_only=review_only,
+            )
+            typer.echo(
+                f"FaultMesh spectate watching {watch_root.name}; no tests are rerun.",
+                err=True,
+            )
+            run_until_stdin_close_or_signal(engine)
+    except (OSError, ReplayStoreError, SpectateError, ValueError, sqlite3.Error) as exc:
         typer.secho(f"FaultMesh spectate failed: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
 

@@ -15,6 +15,7 @@ import type {
   ReplaySession,
   ReplayRecord,
   TimelineEntry,
+  TranscriptSpan,
   ReplayChapter,
   ChapterRunRecord,
   StepNarration,
@@ -256,6 +257,7 @@ export class ReplayAdapter implements FaultMeshAdapter {
     let current: ReplayRecord[] = [];
     let currentKey: string | null = null;
     let currentGrouping: ReplayPromptGroup['grouping'] = 'recorded_events';
+    let currentHasPrompt = false;
     for (const record of records) {
       // The first record can carry both IDs while later actions carry only the
       // turn ID. Turn identity keeps the full action stream with its prompt text.
@@ -265,15 +267,18 @@ export class ReplayAdapter implements FaultMeshAdapter {
       const sameFallback = grouping === 'recorded_events'
         && currentGrouping === grouping
         && current.length < fixedGroupSize;
-      if (current.length > 0 && !samePrompt && !sameFallback) {
+      if (current.length > 0 && ((!samePrompt && !sameFallback)
+        || (record.prompt_text && currentHasPrompt))) {
         recordGroups.push({ records: current, grouping: currentGrouping });
         current = [];
+        currentHasPrompt = false;
       }
       if (current.length === 0) {
         currentKey = key;
         currentGrouping = grouping;
       }
       current.push(record);
+      currentHasPrompt ||= Boolean(record.prompt_text);
     }
     if (current.length > 0) recordGroups.push({ records: current, grouping: currentGrouping });
 
@@ -283,10 +288,10 @@ export class ReplayAdapter implements FaultMeshAdapter {
       const entries = this.exported.timeline.filter(
         (entry) => entry.sequence >= startSequence && entry.sequence <= endSequence
       );
-      const nativeId = groupRecords.find((record) => record.prompt_id || record.turn_id);
+      const prompt = groupRecords.find((record) => record.prompt_text);
       return {
-        id: nativeId?.prompt_id || nativeId?.turn_id || `recorded-events-${index + 1}`,
-        promptText: groupRecords.find((record) => record.prompt_text)?.prompt_text || null,
+        id: prompt?.prompt_id || (prompt ? prompt.id : `recorded-events-${index + 1}`),
+        promptText: prompt?.prompt_text || null,
         startSequence,
         endSequence,
         grouping,
@@ -309,6 +314,10 @@ export class ReplayAdapter implements FaultMeshAdapter {
 
   public getRecordForSequence(sequence: number): ReplayRecord | null {
     return this.exported.records.find((record) => record.sequence === sequence) || null;
+  }
+
+  public getTranscriptSpans(): TranscriptSpan[] {
+    return this.exported.transcript_spans || [];
   }
 
   public setUseBaselineChapters(useBaseline: boolean): void {

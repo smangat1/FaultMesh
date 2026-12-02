@@ -380,7 +380,7 @@ describe('Replay Export Validation (Phase C1)', () => {
       record_id: value.records[0].id,
       sequence: 1,
       kind: 'prompt',
-      text: 'Synthetic prompt.',
+      text: 'Synthetic prompt🙂',
       start_offset: 0,
       end_offset: 17,
       redacted: false,

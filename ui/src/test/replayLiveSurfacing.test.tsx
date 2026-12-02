@@ -152,29 +152,28 @@ describe('Phase 7: live prompt surfacing', () => {
     fireEvent.click(await screen.findByTestId(`history-search-prompt-${SESSION_ID}-2`));
 
     await waitFor(() => expect(screen.getByTestId('replay-recording-indicator')).toBeDefined());
+    const selectedAction = screen.getByTestId('replay-current-seq-badge').textContent;
+    const selectedPrompt = screen.getByRole('navigation', { name: 'Prompts' })
+      .querySelector('[aria-current="true"]')?.getAttribute('data-testid');
+    expect(selectedPrompt).toBeTruthy();
     await waitFor(() => expect(importSession).toHaveBeenCalledTimes(2));
     expect(listPrompts).toHaveBeenCalledWith(SESSION_ID, 'codex');
     expect((await screen.findByTestId('replay-new-prompt-toast')).textContent).toContain(
       'New prompt recorded'
     );
-    expect(screen.getByTestId('replay-current-seq-badge').textContent).toContain('Action 1 of 2');
+    expect(screen.getByTestId('replay-current-seq-badge').textContent).toBe(selectedAction);
+    expect(screen.getByTestId(selectedPrompt!).getAttribute('aria-current')).toBe('true');
     const promptButtons = screen.getAllByTestId(/replay-prompt-nav-/);
     expect(promptButtons).toHaveLength(5);
     const newPrompt = promptButtons[promptButtons.length - 1];
     expect(newPrompt.textContent).toContain('Document the negative input behavior.');
     expect(newPrompt.getAttribute('aria-current')).toBeNull();
-    fireEvent.click(screen.getByTestId('replay-toggle-chapters'));
-    expect(screen.getByTestId('replay-chapters-rail-container').textContent).toContain(
-      'Refactor core logic and verify tests'
-    );
-    expect(screen.getByTestId('replay-chapters-rail-container').textContent).not.toContain(
-      'Recorded events extended'
-    );
-    fireEvent.click(screen.getByTestId('replay-toggle-chapters'));
+    expect(screen.getByTestId('replay-timeline-bar').textContent).not.toContain('Recorded events extended');
+    expect(screen.queryByTestId('replay-toggle-minimap')).toBeNull();
 
     fireEvent.click(newPrompt);
     expect(screen.getByTestId('replay-current-seq-badge').textContent).toContain('Action 1 of 1');
-    expect(screen.getByTestId('replay-prompt-no-code-text').textContent).toContain(
+    expect(screen.getByTestId('review-original-prompt').textContent).toContain(
       'Document the negative input behavior.'
     );
   });

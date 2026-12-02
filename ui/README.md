@@ -1,7 +1,6 @@
-# FaultMesh Desktop UI: Evidence-Backed Debugging Workspace
+# FaultMesh Desktop Session Review
 
-FaultMesh is a local-first visual debugger for Python projects designed to support the core investigation workflow:
-**Choose recorded run → Inspect failed test → See exercised code → Inspect relevant changed code & diff → Read recorded replay comparisons.**
+Choose a project and session, then open a prompt to review changed files, captured source, and recorded agent activity. Full snapshots support inline diffs, split comparisons, and read-only source. Imports with incomplete file evidence display the recorded patch and explain what is missing.
 
 This package contains the interactive desktop UI workspace, launched directly from your terminal as a standalone native desktop application without requiring a localhost dev server or browser.
 
@@ -11,24 +10,23 @@ This package contains the interactive desktop UI workspace, launched directly fr
 
 FaultMesh operates as a sandboxed native desktop application (`nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`) loading local assets via the `file://` protocol.
 
-### Quickstart (from workspace root):
+From the repository root, with Python 3.11+ and Node.js 22.12+ installed:
+
 ```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install .
 ./run-desktop.sh
 ```
 
-### Alternatively (from the `ui/` directory):
-```bash
-cd ui
-npm test          # Run 36/36 automated Vitest component & adapter tests
-npm run build     # Compile clean TypeScript check & Vite production desktop bundle
-./bin/faultmesh-ui # Launch desktop runner
-```
+The launcher installs UI dependencies from `ui/package-lock.json` when needed and builds the desktop bundle. The first launch also downloads Electron. The desktop uses the backend in the repository's `.venv` without activating it. To use a different installation, set `FAULTMESH_EXECUTABLE` to the absolute path of its `faultmesh` executable.
 
-The runner scripts (`run-desktop.sh` and `ui/bin/faultmesh-ui`) automatically verify local dependencies from `package-lock.json` and rebuild the bundle whenever source files change.
+For an existing session, expand the project, select the session, then choose a prompt. Start with its overview, select an activity entry, and open one of its changed files. For live review, choose **Watch project** and start Codex in that folder. **Pause review** keeps collecting activity while you inspect a version. Use **Earlier activity** to go back and **Return to live** to catch up. After stopping a recording, reopen it from **Saved recordings**. A local model is optional.
+
+To use an already installed GGUF with llama.cpp, run `.venv/bin/faultmesh replay-model-select /absolute/path/to/model.gguf` from the repository root. Open a file backed by recorded source, highlight code, and click **Explain selection**. Use **Split diff** to select either recorded side. The popup identifies the result as a local model interpretation.
 
 ---
 
-## Core Architecture: Holistic Project Map & Evidence Layers
+## Legacy project map and test evidence views
 
 ### 1. Whole-Project Map as Primary Product Canvas
 - **Constellation Architecture:** The entire repository is visualized as an interconnected constellation.

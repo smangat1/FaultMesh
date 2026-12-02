@@ -8,6 +8,11 @@ const CHANNELS = Object.freeze({
   stop: 'faultmesh:spectate:stop',
   openRecording: 'faultmesh:spectate:open-recording',
   event: 'faultmesh:spectate:event',
+  liveReview: 'faultmesh:replay:live-review',
+  liveFile: 'faultmesh:replay:live-file',
+  earlierActivity: 'faultmesh:replay:earlier-activity',
+  savedReviews: 'faultmesh:replay:saved-reviews',
+  openSavedReview: 'faultmesh:replay:open-saved-review',
   listHistory: 'faultmesh:spectate:list-history',
   listPrompts: 'faultmesh:spectate:list-prompts',
   searchHistory: 'faultmesh:spectate:search-history',
@@ -22,14 +27,28 @@ const CHANNELS = Object.freeze({
   cancelNarration: 'faultmesh:replay:cancel-narration',
   rerunNarration: 'faultmesh:replay:rerun-narration',
   explainStep: 'faultmesh:replay:explain-step',
+  explainCode: 'faultmesh:replay:explain-code',
   summarizeSelection: 'faultmesh:replay:summarize-selection',
   narrationEvent: 'faultmesh:replay:narration-event',
 });
 
 contextBridge.exposeInMainWorld('faultmeshSpectate', Object.freeze({
+  nativeTitlebar: process.platform === 'darwin',
   chooseProjectFolder: () => ipcRenderer.invoke(CHANNELS.choose),
   startWatch: () => ipcRenderer.invoke(CHANNELS.start),
   stopWatch: () => ipcRenderer.invoke(CHANNELS.stop),
+  readLiveFile: (recording, sequence, file, saved) =>
+    ipcRenderer.invoke(CHANNELS.liveFile, recording, sequence, file, ...(saved ? [true] : [])),
+  readEarlierActivity: (recording, before, limit, saved) =>
+    ipcRenderer.invoke(CHANNELS.earlierActivity, recording, before, limit, ...(saved ? [true] : [])),
+  listSavedReviews: () => ipcRenderer.invoke(CHANNELS.savedReviews),
+  openSavedReview: (id) => ipcRenderer.invoke(CHANNELS.openSavedReview, id),
+  onLiveReview: (callback) => {
+    if (typeof callback !== 'function') throw new TypeError('live review callback must be a function');
+    const listener = (_event, record) => callback(record);
+    ipcRenderer.on(CHANNELS.liveReview, listener);
+    return () => ipcRenderer.removeListener(CHANNELS.liveReview, listener);
+  },
   openRecording: () => ipcRenderer.invoke(CHANNELS.openRecording),
   listHistory: () => ipcRenderer.invoke(CHANNELS.listHistory),
   listPrompts: (sessionId, tool) => ipcRenderer.invoke(CHANNELS.listPrompts, sessionId, tool),
@@ -78,6 +97,7 @@ contextBridge.exposeInMainWorld('faultmeshSpectate', Object.freeze({
     tool,
     sequence,
   ),
+  explainCode: (selection) => ipcRenderer.invoke(CHANNELS.explainCode, selection),
   summarizeSelection: (sessionId, tool, start, end) => ipcRenderer.invoke(
     CHANNELS.summarizeSelection,
     sessionId,

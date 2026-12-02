@@ -30,12 +30,14 @@ class Limits(StrictModel):
     max_stdout_line_bytes: int = Field(ge=1)
     debounce_ms: int = Field(ge=0)
     poll_ms: int = Field(ge=1)
+    max_snapshot_bytes: int = Field(default=32 * 1024 * 1024, ge=1)
+    max_store_bytes: int = Field(default=512 * 1024 * 1024, ge=1)
 
 
 class IgnoreSummary(StrictModel):
     ignored_parts: list[str]
     secret_patterns: list[str]
-    python_only: Literal[True] = True
+    python_only: bool = False
     symlinks_followed: Literal[False] = False
 
 
@@ -44,7 +46,7 @@ class FileSnapshot(StrictModel):
     path: str
     content_sha256: str
     line_count: int = Field(ge=0)
-    parse_ok: bool
+    parse_ok: bool | None
     parse_error: str | None = None
 
 
@@ -83,6 +85,7 @@ class BaseRecord(StrictModel):
 class SessionStarted(BaseRecord):
     event: Literal["session_started"]
     root_display_name: str
+    replay_session_id: str | None = None
     limits: Limits
     ignore: IgnoreSummary
     diff_base: Literal["previous stable snapshot"] = "previous stable snapshot"
@@ -99,6 +102,9 @@ class FileChanged(BaseRecord):
     event: Literal["file_changed"]
     path: str
     kind: Literal["created", "modified", "deleted", "renamed"]
+    event_id: str | None = None
+    observed_at: str | None = None
+    replay_record_id: str | None = None
     from_path: str | None = None
     to_path: str | None = None
     previous_sha256: str | None = None
@@ -107,7 +113,7 @@ class FileChanged(BaseRecord):
     changed_line_ranges: list[LineRange]
     affected_file_ids: list[str]
     affected_symbol_ids: list[str]
-    parse_ok: bool
+    parse_ok: bool | None
     parse_error: str | None = None
 
 
@@ -142,7 +148,7 @@ class StructureUpdate(BaseRecord):
     removed_symbol_ids: list[str]
     changed_node_ids: list[str]
     kept_last_good_symbols: bool
-    parse_ok: bool
+    parse_ok: bool | None
     parse_error: str | None = None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import os
 import shutil
 import signal
 import socket
@@ -42,7 +43,8 @@ def _free_loopback_port() -> int:
 
 def _health_ready(url: str) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=1) as response:  # noqa: S310
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=1) as response:  # noqa: S310
             status = getattr(response, "status", None)
             return isinstance(status, int) and status == 200
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -57,6 +59,8 @@ class LlamaServer:
         *,
         context_size: int = 8_192,
         startup_timeout: float = 60,
+        api_key: str | None = None,
+        parallel: int | None = None,
         port_factory: Callable[[], int] = _free_loopback_port,
         health_check: Callable[[str], bool] = _health_ready,
         process_factory: Callable[..., _Process] | None = None,
@@ -65,6 +69,8 @@ class LlamaServer:
         self.model_path = model_path.expanduser().resolve()
         self.context_size = context_size
         self.startup_timeout = startup_timeout
+        self._api_key = api_key
+        self._parallel = parallel
         self._port_factory = port_factory
         self._health_check = health_check
         self._process_factory = process_factory or subprocess.Popen
@@ -110,6 +116,9 @@ class LlamaServer:
             str(self.context_size),
             "--no-webui",
         ]
+        if self._parallel is not None:
+            command.extend(("--parallel", str(self._parallel)))
+        environ = {**os.environ, "LLAMA_API_KEY": self._api_key} if self._api_key else None
         try:
             self._process = self._process_factory(
                 command,
@@ -117,6 +126,7 @@ class LlamaServer:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 shell=False,
+                env=environ,
             )
         except OSError:
             self._status = LlamaServerStatus(

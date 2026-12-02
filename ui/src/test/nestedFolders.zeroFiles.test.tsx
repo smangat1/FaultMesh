@@ -48,7 +48,7 @@ function createZeroFilesSpectateEvents(): SpectateEvent[] {
 
 describe('Zero Python Files Anywhere', () => {
   const EXPECTED_ZERO_MSG =
-    'No Python files found in this folder. Pick the folder that contains your .py code.';
+    'No eligible text files found in this folder. Choose another project folder.';
 
   it('formatWatchingStatus returns plain zero-files instruction', () => {
     expect(formatWatchingStatus([])).toBe(EXPECTED_ZERO_MSG);

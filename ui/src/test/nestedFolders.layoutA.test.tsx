@@ -86,8 +86,8 @@ describe('Layout A: Root files + subfolder files with cross-folder links', () =>
       </div>
     );
 
-    // Status line reports total Python files across folders
-    expect(screen.getByText('Watching 4 Python files in 2 folders')).toBeDefined();
+    // Status line reports total text files across folders
+    expect(screen.getByText('Watching 4 text files in 2 folders')).toBeDefined();
 
     // Folder groups appear (root and sub/)
     expect(screen.getByText('root')).toBeDefined();

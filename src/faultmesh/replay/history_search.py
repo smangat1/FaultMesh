@@ -322,7 +322,7 @@ def refresh_history_search_index(
             payload = store.get_history_prompt_index(session.source_file_sha256)
             if payload is not None:
                 parsed = _parse_cached_index(payload, session.session_id)
-                if parsed is not None and parsed.search_ready:
+                if parsed is not None and parsed.search_ready and parsed.selection_revision == 2:
                     cached += 1
                     continue
             try:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from faultmesh.replay.chapters import baseline_chapters
+from faultmesh.replay.history_context import prompt_title_line
 from faultmesh.replay.history_discovery import (
     DEFAULT_MAX_SOURCE_BYTES,
     HistoryTool,
@@ -45,6 +47,7 @@ class HistoryPromptIndex(BaseModel):
     prompts: list[HistoryPromptSummary]
     cached: bool = False
     search_ready: bool = False
+    selection_revision: int = 0
 
 
 _TEST_COMMAND = re.compile(
@@ -96,12 +99,31 @@ def _first_line(records: list[ReplayRecord]) -> str | None:
     prompt = next((record.prompt_text for record in records if record.prompt_text), None)
     if prompt is None:
         return None
-    return next((line.strip() for line in prompt.splitlines() if line.strip()), None)
+    return prompt_title_line(prompt)
 
 
 def _prompt_text(records: list[ReplayRecord]) -> str | None:
     prompt = next((record.prompt_text for record in records if record.prompt_text), None)
     return prompt[:_MAX_SEARCH_TEXT_CHARS] if prompt is not None else None
+
+
+def _prompt_groups(
+    exported: ReplayExport, records_by_sequence: dict[int, ReplayRecord],
+) -> Iterator[list[ReplayRecord]]:
+    for chapter in baseline_chapters(exported):
+        group: list[ReplayRecord] = []
+        contains_prompt = False
+        for sequence in range(chapter.start_sequence, chapter.end_sequence + 1):
+            record = records_by_sequence.get(sequence)
+            if record is None:
+                continue
+            if record.prompt_text and contains_prompt:
+                yield group
+                group = []
+            group.append(record)
+            contains_prompt = contains_prompt or bool(record.prompt_text)
+        if group:
+            yield group
 
 
 def build_history_prompt_index(
@@ -113,14 +135,7 @@ def build_history_prompt_index(
         entry.sequence: list(entry.test_evidence) for entry in exported.timeline
     }
     prompts: list[HistoryPromptSummary] = []
-    for chapter in baseline_chapters(exported):
-        records = [
-            records_by_sequence[sequence]
-            for sequence in range(chapter.start_sequence, chapter.end_sequence + 1)
-            if sequence in records_by_sequence
-        ]
-        if not records:
-            continue
+    for records in _prompt_groups(exported, records_by_sequence):
         paths = sorted(
             {
                 path
@@ -130,34 +145,25 @@ def build_history_prompt_index(
         )
         tests = [
             evidence
-            for sequence in range(chapter.start_sequence, chapter.end_sequence + 1)
-            for evidence in tests_by_sequence.get(sequence, [])
+            for record in records
+            for evidence in tests_by_sequence.get(record.sequence, [])
         ]
-        native_id = next(
-            (
-                record.prompt_id or record.turn_id
-                for record in records
-                if record.prompt_id or record.turn_id
-            ),
-            None,
-        ) or chapter.id
+        prompt = next((record for record in records if record.prompt_text), None)
+        first, last = records[0].sequence, records[-1].sequence
+        native_id = (prompt.prompt_id or prompt.id) if prompt else f"recorded-events:{first}:{last}"
         prompts.append(
             HistoryPromptSummary(
                 prompt_id=native_id,
                 first_line=_first_line(records),
                 search_text=_prompt_text(records),
-                start_sequence=chapter.start_sequence,
-                end_sequence=chapter.end_sequence,
+                start_sequence=first,
+                end_sequence=last,
                 changed_files=paths,
                 changed_file_count=len(paths),
                 started_at=min(record.captured_at for record in records).isoformat(),
                 ended_at=max(record.captured_at for record in records).isoformat(),
                 test_observation=_test_observation(records, tests),
-                grouping=(
-                    "prompt_turn"
-                    if chapter.source == "deterministic_prompt_turn"
-                    else "recorded_events"
-                ),
+                grouping="prompt_turn" if prompt else "recorded_events",
             )
         )
     return HistoryPromptIndex(
@@ -165,6 +171,7 @@ def build_history_prompt_index(
         source_file_sha256=source_digest,
         prompts=prompts,
         search_ready=True,
+        selection_revision=2,
     )
 
 
@@ -209,6 +216,7 @@ def list_history_prompts(
                 parsed is not None
                 and parsed.session_id == session_id
                 and parsed.search_ready
+                and parsed.selection_revision == 2
             ):
                 return parsed.model_copy(update={"cached": True})
 
@@ -221,6 +229,7 @@ def list_history_prompts(
             thread_history_path=thread_history_path,
             catalog_path=catalog_path,
             reconstruct_file_state=False,
+            indexed_session=indexed,
         )
         result = build_history_prompt_index(session_id, digest, exported)
         store.cache_history_prompt_index(digest, session_id, result.model_dump_json())

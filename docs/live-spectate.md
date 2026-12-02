@@ -2,7 +2,7 @@
 
 ## Decision and local-only data flow
 
-Live spectate is an explicitly enabled, read-only observer for Python source changes. The engine uses
+Live spectate is an explicitly enabled, read-only observer for bounded UTF-8 file changes. The engine uses
 standard-library polling rather than an OS event dependency. Polling behaves consistently across
 supported platforms, makes atomic-save and debounce behavior deterministic in tests, and adds no
 native package. It opens no HTTP server, WebSocket, socket, or network port.
@@ -18,11 +18,86 @@ The desktop flow is one way:
 5. The renderer can request choose/start/stop and subscribe to facts. It cannot provide a path,
    invoke a command, read arbitrary files, open a URL, or access Node.js.
 
-The poller compares stat identity `(mtime_ns, size, inode)` first and hashes content only for a
-candidate change. It waits for the configured quiet period and accepts a read only when stat values
-are identical before and after the read and again after a short stability interval. Each accepted
-version becomes the in-memory stable baseline. Diffs are therefore against the **previous stable
-snapshot**, never against Git.
+The poller checks filesystem metadata and reads only files with a candidate change. After the
+quiet interval, it accepts bytes only if the file still matches the sampled metadata and remains
+stable during the read. Diffs compare actual observed versions. Intermediate writes between
+samples are unavailable. Rename classification requires matching filesystem identity and bytes.
+
+The watcher stores its baseline and settled batches in the existing replay store. A
+`session_started` record reports the replay session ID, and each `file_changed` record identifies
+its replay checkpoint and observation time. Stop with EOF or SIGTERM. A restarted watcher records
+a fresh baseline, and committed checkpoints from the previous run remain exportable after an
+interruption.
+
+```sh
+faultmesh spectate /path/to/project --store /path/to/replay-store
+faultmesh replay-export SESSION_ID --store /path/to/replay-store --out recording.json
+```
+
+An agent can append a decision while the watcher is running:
+
+```sh
+faultmesh log-decision SESSION_ID "Use the existing replay adapter" \
+  --category implementation --rationale "Keep the change local" \
+  --request-id replay-adapter-1 --store /path/to/replay-store
+```
+
+Only the recording ID and objective are required. Use repeatable `--alternative` options and
+`--expected-outcome` when relevant. The receipt includes the assigned ID, time, and sequence.
+Reuse the same request ID to retry the same decision. The replay sequence records commit order.
+Decisions carry `agent_stated` provenance and contain no filesystem or test evidence.
+
+### Observe an active Codex session
+
+Start watching a project in FaultMesh Desktop or use the CLI below. Start or continue Codex
+normally in that project. FaultMesh discovers matching recent sessions from the local Codex
+catalog and follows their transcripts read-only. There is no skill or model setup.
+
+From the checkout, run `./run-desktop.sh` and choose **Select project**. The live review shows
+committed activity as it arrives. Select a changed file to inspect its recorded checkpoint in
+Monaco. The latest event can advance while the selected checkpoint stays open.
+
+```sh
+faultmesh spectate /path/to/project --store /path/to/replay-store
+faultmesh replay-records RECORDING_ID --after 0 --store /path/to/replay-store
+faultmesh replay-live-context RECORDING_ID --store /path/to/replay-store
+```
+
+The watcher publishes `RECORDING_ID` as its `replay_session_id`. Restarting a project watcher
+in the same store continues its latest Codex-bound recording, with a fresh filesystem snapshot
+and an explicit observation gap for the downtime. Use `--no-codex` to watch only files,
+`--resume-recording RECORDING_ID` to select a previous watcher recording explicitly, or
+`--new-recording` for a fresh recording. Each Codex thread belongs to one recording per store.
+
+Live observation supports paginated rollouts from Codex `0.171.0-alpha.13.2`. For a custom
+transcript, `faultmesh observe-codex RECORDING_ID CODEX_THREAD_UUID --rollout PATH` remains
+available. Place custom transcripts outside the watched project. The evidence query accepts
+`--thread CODEX_THREAD_UUID` when a recording contains multiple threads. It includes source IDs
+for recent public activity and labels historical file diffs as independent project context.
+
+### Optional Codex skill
+
+From the project where you run Codex, copy the skill from the FaultMesh checkout into that
+project's skill directory. This command leaves an existing skill of the same name in place.
+
+```sh
+faultmesh_checkout=/absolute/path/to/FaultMesh
+mkdir -p .agents/skills
+test ! -e .agents/skills/faultmesh && test ! -L .agents/skills/faultmesh &&
+  cp -R "$faultmesh_checkout/skills/faultmesh" .agents/skills/faultmesh
+```
+
+Start a Codex session in that project. Invoke `$faultmesh` once, provide the watcher’s
+`replay_session_id`, project root, and any custom store path, then describe the coding task.
+If you want a new recording, identify the project root explicitly and ask to start one.
+If Codex uses a workspace-write sandbox and the selected store is outside the project, launch
+Codex with `--add-dir /absolute/path/to/replay-store` to allow writes to that store.
+Use `faultmesh replay-export` as shown above to retrieve the decisions. After resume or context
+compaction, repeat the invocation and recording details if the binding was lost.
+
+To uninstall, move the installed `.agents/skills/faultmesh` folder outside the project's
+`.agents/skills` directory. You can restore it by moving it back. Ordinary recording works
+independently of skill installation.
 
 ## `spectate-1.1` records
 
@@ -44,29 +119,20 @@ UTC `emitted_at`, and an `event` discriminator. Event-specific models live in
 | `root_missing` | The selected root disappeared, moved, unmounted, or became inaccessible. |
 | `session_ended` | Clean terminal reason such as stdin close, SIGTERM, stop, or missing root. |
 
-Records contain observable facts only. They do not attribute an editor or person, explain intent,
-run tests, claim that a change works, or turn static `possible_call` edges into observed edges.
-The initial relationship update follows `initial_snapshot`; later updates follow the complete batch
-of file, source, diff, and structure facts for each settled group of changes.
+Records describe filesystem observations without assigning authorship or running tests.
 
 ## Default bounds and exclusions
 
-Defaults are 2,000 watched files, 512 KiB per file, 2,000 diff lines, 200 emitted records per
-second, 20,000 characters per source line, 1 MiB per stdout line, 250 ms quiet debounce, and 100 ms
-polling. Bound outcomes are labeled with `watch_error`, or with `complete=false`, `truncated=true`,
-and a reason on the source/diff record. Relationship updates set `complete=false` and list
-`partial_reasons` when file limits, read bounds, or stale/invalid parses make the relationship view
-partial. Multiple writes inside one quiet window coalesce into the final stable version, and the
-relationship index is rebuilt only after that settled batch.
+Defaults include 2,000 files, 512 KiB per file, 32 MiB per snapshot, and 512 MiB of stored content.
+The default active polling and debounce intervals are 100 ms and 250 ms. Polling backs off to
+400 ms after a quiet second. Read failures and content bounds
+produce explicit gaps or skips. The watcher shares replay capture rules for text, secret-like paths,
+dependencies, artifacts, recording files, and symlinks.
 
-The walker reuses `IGNORED_PARTS`, never follows file or directory symlinks, accepts Python files
-only, resolves every candidate beneath the chosen root, and ignores nested Git worktrees. It never
-reads or names secret-like candidates matching `.env*`, `*.pem`, `*.key`, `id_rsa*`, or
-`credentials*`. `.faultmesh` is ignored, so existing evidence and local state are untouched.
+## Legacy optional structure and evidence behavior
 
-## Structure and evidence behavior
-
-File IDs remain `file:<project-relative-path>` and symbol IDs come from the existing structure
+The ordinary watcher emits file metadata with no AST analysis. In legacy Python structure mode,
+file IDs remain `file:<project-relative-path>` and symbol IDs come from the existing structure
 indexer. A stable changed file alone is re-indexed. The relationship event reuses the V3
 `StaticEdge`, `UnresolvedReference`, and external-module shapes and parses only the watcher's
 already-bounded in-memory bytes; it never imports or executes watched code. Changed ranges overlap

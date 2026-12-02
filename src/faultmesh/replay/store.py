@@ -7,8 +7,10 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -16,29 +18,58 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from faultmesh.replay.capture import CapturedSnapshot, capture_snapshot, root_identity
+from faultmesh.replay.capture import (
+    CapturedSnapshot,
+    capture_snapshot,
+    file_skip_reason,
+    root_identity,
+    text_skip_reason,
+)
 from faultmesh.replay.models import (
+    CODEX_ROLLOUT_PROVENANCE,
+    MAX_DECISION_FIELD_BYTES,
+    AgentDecision,
+    AgentRecordKind,
     AttributionStatus,
     CapturedFile,
     CaptureEnvelope,
+    CaptureFilePayload,
     CaptureLimits,
     Completeness,
     RecordKind,
     ReplayRecord,
     ReplaySession,
     SessionStatus,
+    SkippedPath,
     SnapshotManifest,
     StructuredTestEvidence,
     TestAssociation,
 )
-from faultmesh.replay.privacy import redact_value
+from faultmesh.replay.privacy import redact_history_text, redact_value
 from faultmesh.structure.index import index_python_bytes
 
-STORE_SCHEMA_VERSION = 3
+STORE_SCHEMA_VERSION = 5
+CODEX_CURSOR_PREFIX = "codex-live:"
+CODEX_ACTIVITY_MAX_BYTES = 32 * 1024 * 1024
 
 
 class ReplayStoreError(RuntimeError):
     """A replay store is corrupt, incompatible, or violates its contract."""
+
+
+@dataclass(frozen=True)
+class CodexCursor:
+    device: int
+    inode: int
+    offset: int = 0
+    generation: int = 0
+    anchor: str = ""
+    turn_id: str | None = None
+    discarding_line: bool = False
+    unavailable: bool = False
+    outage: int = 0
+    stored_bytes: int = 0
+    exhausted: bool = False
 
 
 def default_replay_root() -> Path:
@@ -65,20 +96,31 @@ def _manifest_id(
 
 
 class ReplayStore:
-    def __init__(self, root: Path | str) -> None:
+    def __init__(
+        self, root: Path | str, *, index_python: bool = False, existing_only: bool = False,
+    ) -> None:
+        self.index_python = index_python
         self.root = Path(root).expanduser().resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
         self.objects = self.root / "objects"
-        self.objects.mkdir(exist_ok=True)
-        self._cleanup_temporary_objects()
         self.path = self.root / "replay.sqlite3"
-        self.connection = sqlite3.connect(self.path)
+        if existing_only:
+            if not self.path.is_file():
+                raise ReplayStoreError("recording store not found; check --store")
+            self.connection = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True)
+        else:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.objects.mkdir(exist_ok=True)
+            self.connection = sqlite3.connect(self.path)
         self.connection.row_factory = sqlite3.Row
         try:
             self.connection.execute("PRAGMA foreign_keys = ON")
             self.connection.execute("PRAGMA journal_mode = WAL")
             self.connection.execute("PRAGMA synchronous = FULL")
             self._open_schema()
+            if not existing_only:
+                with self.connection:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                    self._cleanup_temporary_objects()
         except Exception:
             self.connection.close()
             raise
@@ -121,33 +163,33 @@ class ReplayStore:
             frozenset(phase_one_expected),
             frozenset(expected - {"test_evidence"}),
         }
-        if frozenset(tables) in phase_one_layouts and version == 1:
-            self._migrate_v1_to_v3()
-            return
-        if tables == phase_two_expected and version == 2:
-            self._migrate_v2_to_v3()
+        if (
+            (frozenset(tables) in phase_one_layouts and version == 1)
+            or (tables == phase_two_expected and version == 2)
+            or (tables == expected and version in {3, 4})
+        ):
+            self._migrate_to_v5()
             return
         if tables != expected:
             raise ReplayStoreError("replay store schema is unsupported; choose a fresh store root")
         if version_row is None or int(version_row["version"]) != STORE_SCHEMA_VERSION:
             raise ReplayStoreError("replay store version is unsupported; choose a fresh store root")
 
-    def _migrate_v1_to_v3(self) -> None:
+    def _migrate_to_v5(self) -> None:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
-            self._create_test_evidence_table()
+            version = self.connection.execute("SELECT version FROM schema_metadata").fetchone()[0]
+            if version == 1:
+                self._create_test_evidence_table()
             self._create_history_prompt_indexes_table()
-            self.connection.execute("UPDATE schema_metadata SET version = 3")
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
-
-    def _migrate_v2_to_v3(self) -> None:
-        try:
-            self.connection.execute("BEGIN IMMEDIATE")
-            self._create_history_prompt_indexes_table()
-            self.connection.execute("UPDATE schema_metadata SET version = 3")
+            columns = self.connection.execute("PRAGMA table_info(ingestion_cursors)")
+            if not any(row["name"] == "state_json" for row in columns):
+                self.connection.execute("ALTER TABLE ingestion_cursors ADD COLUMN state_json TEXT")
+            self.connection.execute("DROP INDEX IF EXISTS codex_cursor_session_id")
+            self._create_codex_cursor_indexes()
+            self.connection.execute(
+                "UPDATE schema_metadata SET version = ?", (STORE_SCHEMA_VERSION,)
+            )
             self.connection.commit()
         except Exception:
             self.connection.rollback()
@@ -166,6 +208,13 @@ class ReplayStore:
             "CREATE TABLE IF NOT EXISTS history_prompt_indexes ("
             "source_file_sha256 TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
             "cached_at TEXT NOT NULL, payload_json TEXT NOT NULL)"
+        )
+
+    def _create_codex_cursor_indexes(self) -> None:
+        self.connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS codex_cursor_source_name "
+            "ON ingestion_cursors (source_name) "
+            "WHERE state_json IS NOT NULL AND source_name GLOB 'codex-live:*'"
         )
 
     def _create_schema(self) -> None:
@@ -216,10 +265,12 @@ class ReplayStore:
                 "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, "
                 "source_name TEXT NOT NULL, generation INTEGER NOT NULL, device INTEGER NOT NULL, "
                 "inode INTEGER NOT NULL, offset INTEGER NOT NULL, last_source_sequence INTEGER, "
+                "state_json TEXT, "
                 "PRIMARY KEY (session_id, source_name))"
             )
             self._create_test_evidence_table()
             self._create_history_prompt_indexes_table()
+            self._create_codex_cursor_indexes()
             self.connection.execute(
                 "INSERT INTO schema_metadata VALUES (?)", (STORE_SCHEMA_VERSION,)
             )
@@ -248,6 +299,18 @@ class ReplayStore:
             "SELECT record_json FROM sessions ORDER BY created_at, id"
         ).fetchall()
         return [ReplaySession.model_validate_json(row["record_json"]) for row in rows]
+
+    def saved_live_reviews(self) -> list[dict[str, str]]:
+        rows = self.connection.execute(
+            "SELECT id, project_root, created_at FROM sessions "
+            "WHERE codex_version = 'faultmesh-live' AND status = 'stopped' "
+            "ORDER BY created_at DESC, id LIMIT 50"
+        ).fetchall()
+        return [
+            {"id": row["id"], "project": Path(row["project_root"]).name or "Project",
+             "createdAt": row["created_at"]}
+            for row in rows
+        ]
 
     def get_history_prompt_index(self, source_file_sha256: str) -> str | None:
         row = self.connection.execute(
@@ -279,13 +342,15 @@ class ReplayStore:
         limits: CaptureLimits | None = None,
         raw_logging: bool = False,
         session_id: str | None = None,
+        initial_snapshot: CapturedSnapshot | None = None,
+        observed_at: datetime | None = None,
     ) -> ReplaySession:
         root = Path(project_root).resolve(strict=True)
         if not root.is_dir():
             raise ReplayStoreError("selected replay root must be a directory")
         active_limits = limits or CaptureLimits()
-        snapshot = capture_snapshot(root, active_limits)
-        created_at = _now()
+        snapshot = initial_snapshot or capture_snapshot(root, active_limits)
+        created_at = observed_at or _now()
         identity = session_id or f"replay-{uuid4().hex[:16]}"
         session = ReplaySession(
             id=identity,
@@ -313,6 +378,8 @@ class ReplayStore:
                     ),
                 )
             envelope = self._snapshot_envelope(session, snapshot, RecordKind.INITIAL_SNAPSHOT)
+            if observed_at is not None:
+                envelope = envelope.model_copy(update={"captured_at": observed_at})
             self.add_envelope(
                 envelope,
                 source_identity=f"session:{identity}:initial",
@@ -357,6 +424,48 @@ class ReplayStore:
                 ),
             )
         return stopped
+
+    def resume_watch(
+        self, session_id: str, root: Path, snapshot: CapturedSnapshot,
+    ) -> ReplayRecord:
+        """Start a fresh filesystem baseline while retaining the Codex cursors."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if (
+                session.codex_version != "faultmesh-live"
+                or self.get_project_root(session_id) != root
+            ):
+                raise ReplayStoreError("recording does not belong to this project watcher")
+            reopened = session.model_copy(
+                update={"status": SessionStatus.ACTIVE, "stopped_at": None}
+            )
+            self.connection.execute(
+                "UPDATE sessions SET stopped_at = NULL, status = ?, record_json = ? WHERE id = ?",
+                (reopened.status.value, reopened.model_dump_json(), session_id),
+            )
+        try:
+            self.append_gap(
+                session_id, source_identity=f"watch-resume:{uuid4().hex}", source_offset=0,
+                reason="filesystem_observation_interrupted", provenance="filesystem_observation",
+            )
+            envelope = self._snapshot_envelope(reopened, snapshot, RecordKind.INITIAL_SNAPSHOT)
+            return self.add_envelope(
+                envelope, source_identity=f"watch-resume:{envelope.record_id}", source_offset=0,
+                provenance="watcher_restart_snapshot",
+            )
+        except Exception:
+            self.stop_session(session_id)
+            raise
+
+    def find_codex_watch(self, root: Path) -> str | None:
+        row = self.connection.execute(
+            "SELECT id FROM sessions WHERE project_root = ? AND codex_version = 'faultmesh-live' "
+            "AND EXISTS (SELECT 1 FROM ingestion_cursors WHERE session_id = sessions.id "
+            "AND state_json IS NOT NULL AND source_name GLOB 'codex-live:*') "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (str(root),),
+        ).fetchone()
+        return str(row["id"]) if row is not None else None
 
     def capture_checkpoint(
         self, session_id: str, *, provenance: str = "manual_checkpoint"
@@ -422,7 +531,12 @@ class ReplayStore:
         files: list[CapturedFile] = []
         contents: dict[str, bytes] = {}
         new_bytes = 0
+        new_hashes: set[str] = set()
+        if len(envelope.files) > limits.max_files:
+            raise ReplayStoreError("capture payload exceeds file count limit")
         for payload in envelope.files:
+            if (reason := file_skip_reason(payload.path)) is not None:
+                raise ReplayStoreError(f"capture payload contains an excluded path: {reason}")
             try:
                 data = base64.b64decode(payload.content_base64, validate=True)
             except ValueError as exc:
@@ -434,29 +548,140 @@ class ReplayStore:
                 raise ReplayStoreError("capture payload exceeds per-file limit")
             if payload.path in contents:
                 raise ReplayStoreError("capture payload contains a duplicate path")
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ReplayStoreError("capture payload is not bounded UTF-8 source") from exc
-            file_node, _symbols, parse_error = index_python_bytes(payload.path, data)
+            if (reason := text_skip_reason(data)) is not None:
+                raise ReplayStoreError(f"capture payload is not bounded UTF-8 text: {reason}")
             files.append(
                 CapturedFile(
                     path=payload.path,
                     content_sha256=digest,
                     size=len(data),
                     mtime_ns=payload.mtime_ns,
-                    parse_ok=parse_error is None,
-                    parse_error=file_node.parse_error,
                 )
             )
             contents[payload.path] = data
-            if not self._object_path(digest).exists():
+            if digest not in new_hashes and not self._object_path(digest).exists():
+                new_hashes.add(digest)
                 new_bytes += len(data)
         if sum(len(value) for value in contents.values()) > limits.max_snapshot_bytes:
             raise ReplayStoreError("capture payload exceeds snapshot limit")
-        if self._object_bytes_used() + new_bytes > limits.max_store_bytes:
+        if new_bytes and self._object_bytes_used() + new_bytes > limits.max_store_bytes:
             raise ReplayStoreError("capture payload exceeds selected store byte limit")
         return sorted(files, key=lambda item: item.path), contents
+
+    def add_observed_checkpoint(
+        self,
+        session_id: str,
+        *,
+        base_manifest_id: str,
+        files: list[CaptureFilePayload],
+        removed_paths: Collection[str],
+        skipped: list[SkippedPath],
+        partial: bool,
+        observed_at: datetime,
+        renames: Mapping[str, str],
+        observed_paths: list[str],
+    ) -> ReplayRecord:
+        """Commit settled changes and carry unchanged file references into the next snapshot."""
+        session = self.get_session(session_id)
+        envelope = CaptureEnvelope(
+            record_id=f"record-{uuid4().hex}",
+            record_type=RecordKind.CHECKPOINT,
+            captured_at=observed_at,
+            project_root_sha256=session.project_root_sha256,
+            codex_version=session.codex_version,
+            session_id=session_id,
+            files=files,
+            skipped=skipped,
+            partial=partial,
+        )
+        return self._add_envelope(
+            envelope,
+            source_identity=f"observation:{envelope.record_id}",
+            source_offset=0,
+            provenance="filesystem_observation",
+            observation_base=base_manifest_id,
+            removed_paths=removed_paths,
+            renames=renames,
+            observed_paths=observed_paths,
+        )
+
+    def log_decision(
+        self, session_id: str, decision: AgentDecision, *, request_id: str | None = None
+    ) -> ReplayRecord:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session_id):
+            raise ReplayStoreError("invalid recording ID; use replay_session_id from the watcher")
+        if request_id is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id):
+            raise ReplayStoreError(
+                "request ID must be 1–128 letters, digits, hyphens or underscores"
+            )
+        try:
+            session = self.get_session(session_id)
+        except KeyError:
+            raise ReplayStoreError(
+                "recording not found; check the session ID and --store"
+            ) from None
+
+        # Apply history redaction even for sessions configured for raw tool transcripts.
+        limit = min(session.limits.max_text_field_bytes, MAX_DECISION_FIELD_BYTES)
+        redacted = truncated = False
+
+        def clean(text: str) -> str:
+            nonlocal redacted, truncated
+            result = redact_history_text(text, limit)
+            redacted |= bool(result.redaction_counts)
+            truncated |= result.truncated
+            return cast(str, result.value)
+
+        safe_decision = AgentDecision(
+            category=decision.category,
+            objective=clean(decision.objective),
+            rationale=clean(decision.rationale) if decision.rationale is not None else None,
+            alternatives=[clean(value) for value in decision.alternatives],
+            expected_outcome=(
+                clean(decision.expected_outcome) if decision.expected_outcome is not None else None
+            ),
+        )
+        record_id = f"record-{uuid4().hex}"
+        key = record_id if request_id is None else hashlib.sha256(request_id.encode()).hexdigest()
+        source_identity = f"decision:{key}"
+        try:
+            with self.connection:
+                self.connection.execute("BEGIN IMMEDIATE")
+                existing = self.connection.execute(
+                    "SELECT record_json FROM records WHERE session_id = ? "
+                    "AND source_identity = ? AND source_offset = 0",
+                    (session_id, source_identity),
+                ).fetchone()
+                if existing is not None:
+                    record = ReplayRecord.model_validate_json(existing["record_json"])
+                    if record.decision != safe_decision:
+                        raise ReplayStoreError(
+                            "request ID is already used for a different decision"
+                        )
+                    return record
+                if self.get_session(session_id).status != SessionStatus.ACTIVE:
+                    raise ReplayStoreError("replay session is stopped")
+                record = ReplayRecord(
+                    id=record_id,
+                    session_id=session_id,
+                    sequence=self._next_sequence(session_id),
+                    source_identity=source_identity,
+                    source_offset=0,
+                    record_type=AgentRecordKind.DECISION,
+                    captured_at=_now(),
+                    provenance="agent_stated",
+                    completeness=Completeness.PARTIAL if truncated else Completeness.COMPLETE,
+                    attribution_status=AttributionStatus.NOT_APPLICABLE,
+                    decision=safe_decision,
+                    truncated=truncated,
+                    redaction_applied=redacted,
+                )
+                self._insert_record(record)
+                return record
+        except sqlite3.IntegrityError as exc:
+            raise ReplayStoreError(
+                "decision transaction failed; retry with the same request ID"
+            ) from exc
 
     def add_envelope(
         self,
@@ -465,6 +690,23 @@ class ReplayStore:
         source_identity: str,
         source_offset: int,
         provenance: str,
+    ) -> ReplayRecord:
+        return self._add_envelope(
+            envelope, source_identity=source_identity,
+            source_offset=source_offset, provenance=provenance,
+        )
+
+    def _add_envelope(
+        self,
+        envelope: CaptureEnvelope,
+        *,
+        source_identity: str,
+        source_offset: int,
+        provenance: str,
+        observation_base: str | None = None,
+        removed_paths: Collection[str] = (),
+        renames: Mapping[str, str] | None = None,
+        observed_paths: list[str] | None = None,
     ) -> ReplayRecord:
         existing = self.connection.execute(
             "SELECT record_json FROM records "
@@ -480,20 +722,6 @@ class ReplayStore:
             raise ReplayStoreError("capture root does not match the selected session root")
         if envelope.codex_version != session.codex_version:
             raise ReplayStoreError("capture Codex version does not match the selected adapter")
-        files, contents = self._decode_payloads(envelope, session.limits)
-        manifest: SnapshotManifest | None = None
-        if envelope.record_type not in {RecordKind.GAP, RecordKind.UNSUPPORTED}:
-            skipped_json = [item.model_dump(mode="json") for item in envelope.skipped]
-            manifest = SnapshotManifest(
-                id=_manifest_id(files, envelope.partial, skipped_json),
-                files=files,
-                skipped=envelope.skipped,
-                partial=envelope.partial,
-            )
-            for path, data in contents.items():
-                digest = next(item.content_sha256 for item in files if item.path == path)
-                self._write_object(digest, data)
-
         clean_input: object | None = envelope.raw_tool_input
         clean_response: object | None = envelope.raw_tool_response
         redacted = envelope.redaction_applied
@@ -518,13 +746,52 @@ class ReplayStore:
             if duplicate is not None:
                 self.connection.rollback()
                 return ReplayRecord.model_validate_json(duplicate["record_json"])
-            if manifest is not None:
+            if self.get_session(envelope.session_id).status != SessionStatus.ACTIVE:
+                raise ReplayStoreError("replay session is stopped")
+            files, contents = self._decode_payloads(envelope, session.limits)
+            if observation_base is not None:
+                latest = self.connection.execute(
+                    "SELECT manifest_id FROM records WHERE session_id = ? "
+                    "AND manifest_id IS NOT NULL "
+                    "ORDER BY sequence DESC LIMIT 1",
+                    (session.id,),
+                ).fetchone()
+                if latest is None or latest["manifest_id"] != observation_base:
+                    raise ReplayStoreError("observation snapshot base changed")
+                previous_files = self.get_manifest(observation_base).files
+                previous_paths = {item.path for item in previous_files}
+                removed = set(removed_paths)
+                if renames and any(
+                    new not in contents or new in previous_paths
+                    or old not in previous_paths or old not in removed
+                    for new, old in renames.items()
+                ):
+                    raise ReplayStoreError("invalid observation rename")
+                replaced = set(contents) | removed
+                if observed_paths is not None and not set(observed_paths) <= replaced:
+                    raise ReplayStoreError("observation paths do not match snapshot changes")
+                files.extend(item for item in previous_files if item.path not in replaced)
+                files.sort(key=lambda item: item.path)
+                if len(files) > session.limits.max_files:
+                    raise ReplayStoreError("observation exceeds file count limit")
+                if sum(item.size for item in files) > session.limits.max_snapshot_bytes:
+                    raise ReplayStoreError("observation exceeds snapshot byte limit")
+            manifest: SnapshotManifest | None = None
+            if envelope.record_type not in {RecordKind.GAP, RecordKind.UNSUPPORTED}:
+                skipped_json = [item.model_dump(mode="json") for item in envelope.skipped]
+                manifest = SnapshotManifest(
+                    id=_manifest_id(files, envelope.partial, skipped_json),
+                    files=files,
+                    skipped=envelope.skipped,
+                    partial=envelope.partial,
+                )
+                written: set[str] = set()
+                for item in files:
+                    if item.path in contents and item.content_sha256 not in written:
+                        self._write_object(item.content_sha256, contents[item.path])
+                        written.add(item.content_sha256)
                 self._insert_manifest(manifest)
-            sequence_row = self.connection.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM records WHERE session_id = ?",
-                (envelope.session_id,),
-            ).fetchone()
-            sequence = int(sequence_row["next"])
+            sequence = self._next_sequence(envelope.session_id)
             before_manifest_id: str | None = None
             after_manifest_id: str | None = None
             attribution = AttributionStatus.UNKNOWN
@@ -538,6 +805,7 @@ class ReplayStore:
                 after_manifest_id = manifest.id if manifest else None
                 pre = self.connection.execute(
                     "SELECT record_json FROM records WHERE session_id = ? "
+                    "AND json_extract(record_json, '$.codex_session_id') IS NULL "
                     "ORDER BY sequence DESC",
                     (envelope.session_id,),
                 ).fetchall()
@@ -551,10 +819,18 @@ class ReplayStore:
                         attribution = AttributionStatus.TOOL_BOUNDARY
                         break
             elif envelope.record_type == RecordKind.CHECKPOINT:
+                before_manifest_id = observation_base
+                if observation_base is None:
+                    previous = self.connection.execute(
+                        "SELECT manifest_id FROM records WHERE session_id = ? "
+                        "AND json_extract(record_json, '$.record_type') != 'decision' "
+                        "AND json_extract(record_json, '$.codex_session_id') IS NULL "
+                        "ORDER BY sequence DESC LIMIT 1",
+                        (session.id,),
+                    ).fetchone()
+                    before_manifest_id = previous["manifest_id"] if previous is not None else None
                 after_manifest_id = manifest.id if manifest else None
                 attribution = AttributionStatus.OBSERVED_CHECKPOINT
-            elif envelope.record_type == RecordKind.GAP:
-                attribution = AttributionStatus.UNKNOWN
             completeness = Completeness.COMPLETE
             if envelope.record_type == RecordKind.GAP:
                 completeness = Completeness.MISSING
@@ -588,22 +864,11 @@ class ReplayStore:
                 tool_input=clean_input,
                 tool_response=clean_response,
                 gap_reason=envelope.gap_reason,
+                observed_renames=dict(renames or {}),
+                observed_paths=observed_paths,
             )
-            self.connection.execute(
-                "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    record.session_id,
-                    record.sequence,
-                    record.id,
-                    record.source_identity,
-                    record.source_offset,
-                    record.source_sequence,
-                    record.captured_at.isoformat(),
-                    record.manifest_id,
-                    record.model_dump_json(),
-                ),
-            )
-            if manifest is not None:
+            self._insert_record(record)
+            if manifest is not None and self.index_python and observation_base is None:
                 self._insert_structures(record, manifest, contents)
             self.connection.commit()
             return record
@@ -615,6 +880,29 @@ class ReplayStore:
         except Exception:
             self.connection.rollback()
             raise
+
+    def _next_sequence(self, session_id: str) -> int:
+        row = self.connection.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM records WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row["next"])
+
+    def _insert_record(self, record: ReplayRecord) -> None:
+        self.connection.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.session_id,
+                record.sequence,
+                record.id,
+                record.source_identity,
+                record.source_offset,
+                record.source_sequence,
+                record.captured_at.isoformat(),
+                record.manifest_id,
+                record.model_dump_json(),
+            ),
+        )
 
     def _insert_manifest(self, manifest: SnapshotManifest) -> None:
         existing = self.connection.execute(
@@ -641,7 +929,7 @@ class ReplayStore:
                     item.content_sha256,
                     item.size,
                     item.mtime_ns,
-                    int(item.parse_ok),
+                    int(item.parse_ok is True),
                     item.parse_error,
                 )
                 for item in manifest.files
@@ -652,6 +940,8 @@ class ReplayStore:
         self, record: ReplayRecord, manifest: SnapshotManifest, contents: dict[str, bytes]
     ) -> None:
         for item in manifest.files:
+            if Path(item.path).suffix.lower() != ".py":
+                continue
             data = contents[item.path]
             file_node, symbols, parse_error = index_python_bytes(item.path, data)
             stale = parse_error is not None
@@ -722,6 +1012,59 @@ class ReplayStore:
             (session_id,),
         ).fetchall()
         return [ReplayRecord.model_validate_json(row["record_json"]) for row in rows]
+
+    def records_after(
+        self, session_id: str, after_sequence: int, *, limit: int,
+    ) -> list[ReplayRecord]:
+        self._session_row(session_id)
+        rows = self.connection.execute(
+            "SELECT record_json FROM records WHERE session_id = ? AND sequence > ? "
+            "ORDER BY sequence LIMIT ?", (session_id, after_sequence, limit),
+        )
+        return [ReplayRecord.model_validate_json(row[0]) for row in rows]
+
+    def records_before(
+        self, session_id: str, before_sequence: int, *, limit: int,
+    ) -> list[ReplayRecord]:
+        self._session_row(session_id)
+        rows = self.connection.execute(
+            "SELECT record_json FROM records WHERE session_id = ? AND sequence < ? "
+            "ORDER BY sequence DESC LIMIT ?", (session_id, before_sequence, limit),
+        ).fetchall()
+        return [ReplayRecord.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def recent_codex_prompts(
+        self, session_id: str, before_sequence: int, *, limit: int,
+    ) -> list[ReplayRecord]:
+        rows = self.connection.execute(
+            "SELECT record_json FROM records WHERE session_id = ? AND sequence < ? "
+            "AND json_extract(record_json, '$.codex_activity') = 'user_prompt' "
+            "ORDER BY sequence DESC LIMIT ?", (session_id, before_sequence, limit),
+        ).fetchall()
+        return [ReplayRecord.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def recent_codex_turn_ends(
+        self, session_id: str, before_sequence: int, *, limit: int,
+    ) -> list[ReplayRecord]:
+        rows = self.connection.execute(
+            "SELECT record_json FROM records WHERE session_id = ? AND sequence < ? "
+            "AND json_extract(record_json, '$.codex_activity') "
+            "IN ('turn_completed', 'turn_interrupted') ORDER BY sequence DESC LIMIT ?",
+            (session_id, before_sequence, limit),
+        ).fetchall()
+        return [ReplayRecord.model_validate_json(row[0]) for row in reversed(rows)]
+
+    def get_record(self, session_id: str, sequence: int) -> ReplayRecord:
+        row = self.connection.execute(
+            "SELECT record_json FROM records WHERE session_id = ? AND sequence = ?",
+            (session_id, sequence),
+        ).fetchone()
+        if row is None:
+            raise KeyError("unknown replay record")
+        return ReplayRecord.model_validate_json(row[0])
+
+    def current_sequence(self, session_id: str) -> int:
+        return self._next_sequence(session_id) - 1
 
     def get_manifest(self, manifest_id: str) -> SnapshotManifest:
         row = self.connection.execute(
@@ -817,6 +1160,7 @@ class ReplayStore:
     def delete_session(self, session_id: str) -> None:
         self._session_row(session_id)
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self.connection.execute(
                 "DELETE FROM manifest_files WHERE manifest_id NOT IN "
@@ -826,18 +1170,23 @@ class ReplayStore:
                 "DELETE FROM manifests WHERE id NOT IN "
                 "(SELECT DISTINCT manifest_id FROM records WHERE manifest_id IS NOT NULL)"
             )
-        referenced = {
-            str(row["content_sha256"])
-            for row in self.connection.execute("SELECT DISTINCT content_sha256 FROM manifest_files")
-        }
-        for directory in self.objects.iterdir():
-            if not directory.is_dir() or directory.is_symlink():
-                continue
-            for path in directory.iterdir():
-                if path.is_file() and path.name not in referenced:
-                    path.unlink()
-            with contextlib.suppress(OSError):
-                directory.rmdir()
+        with self.connection:
+            # Serialize collection with object writes, which precede manifest commits.
+            self.connection.execute("BEGIN IMMEDIATE")
+            referenced = {
+                str(row["content_sha256"])
+                for row in self.connection.execute(
+                    "SELECT DISTINCT content_sha256 FROM manifest_files"
+                )
+            }
+            for directory in self.objects.iterdir():
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                for path in directory.iterdir():
+                    if path.is_file() and path.name not in referenced:
+                        path.unlink()
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
 
     def get_cursor(self, session_id: str, source_name: str) -> sqlite3.Row | None:
         row = self.connection.execute(
@@ -845,6 +1194,112 @@ class ReplayStore:
             (session_id, source_name),
         ).fetchone()
         return cast(sqlite3.Row | None, row)
+
+    def get_codex_cursor(self, session_id: str, codex_session_id: str) -> CodexCursor | None:
+        name = CODEX_CURSOR_PREFIX + codex_session_id
+        rows = self.connection.execute(
+            "SELECT * FROM ingestion_cursors WHERE state_json IS NOT NULL "
+            "AND source_name GLOB 'codex-live:*' "
+            "AND source_name = ?", (name,),
+        )
+        cursor = None
+        for row in rows:
+            if row["session_id"] != session_id or row["source_name"] != name:
+                raise ReplayStoreError("Codex session or recording is already bound elsewhere")
+            state = json.loads(row["state_json"])
+            state.update({key: row[key] for key in ("device", "inode", "offset", "generation")})
+            cursor = CodexCursor(**state)
+        return cursor
+
+    def codex_threads(self, session_id: str, *, limit: int) -> tuple[str, ...]:
+        rows = self.connection.execute(
+            "SELECT source_name FROM ingestion_cursors WHERE session_id = ? "
+            "AND state_json IS NOT NULL AND source_name GLOB 'codex-live:*' "
+            "ORDER BY source_name DESC LIMIT ?", (session_id, limit),
+        )
+        return tuple(str(row["source_name"]).removeprefix(CODEX_CURSOR_PREFIX) for row in rows)
+
+    def commit_codex_batch(
+        self,
+        session_id: str,
+        codex_session_id: str,
+        *,
+        previous: CodexCursor | None,
+        updated: CodexCursor,
+        records: Sequence[ReplayRecord],
+    ) -> tuple[int, CodexCursor] | None:
+        """Publish source progress and normalized evidence in the same SQLite transaction."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            session = self.get_session(session_id)
+            if session.status != SessionStatus.ACTIVE:
+                raise ReplayStoreError("replay session is stopped")
+            if self.get_codex_cursor(session_id, codex_session_id) != previous:
+                return None
+            limit = min(session.limits.max_store_bytes, CODEX_ACTIVITY_MAX_BYTES)
+            other_bytes = self.connection.execute(
+                "SELECT COALESCE(SUM(json_extract(state_json, '$.stored_bytes')), 0) "
+                "FROM ingestion_cursors WHERE session_id = ? AND source_name GLOB 'codex-live:*' "
+                "AND source_name != ?", (session_id, CODEX_CURSOR_PREFIX + codex_session_id),
+            ).fetchone()[0]
+            sequence = self._next_sequence(session_id)
+            stored_bytes = updated.stored_bytes
+            committed = 0
+            for record in records:
+                if record.session_id != session_id or record.codex_session_id != codex_session_id:
+                    raise ReplayStoreError("Codex activity does not match the recording binding")
+                if self.connection.execute(
+                    "SELECT 1 FROM records WHERE session_id = ? AND id = ?",
+                    (session_id, record.id),
+                ).fetchone():
+                    continue
+                record = record.model_copy(update={"sequence": sequence})
+                record_bytes = len(record.model_dump_json().encode("utf-8"))
+                if stored_bytes + record_bytes + other_bytes > limit:
+                    # Reserve one terminal marker even when the configured budget is tiny.
+                    self._insert_record(ReplayRecord(
+                        id=f"codex-budget:{codex_session_id}",
+                        session_id=session_id,
+                        sequence=sequence,
+                        source_identity=f"{CODEX_CURSOR_PREFIX}{codex_session_id}:budget",
+                        source_offset=0,
+                        record_type=RecordKind.GAP,
+                        captured_at=record.observed_at or record.captured_at,
+                        observed_at=record.observed_at,
+                        provenance=CODEX_ROLLOUT_PROVENANCE,
+                        codex_session_id=codex_session_id,
+                        completeness=Completeness.MISSING,
+                        attribution_status=AttributionStatus.NOT_APPLICABLE,
+                        partial=True,
+                        gap_reason="codex_activity_storage_limit",
+                    ))
+                    updated = replace(updated, exhausted=True)
+                    committed += 1
+                    break
+                self._insert_record(record)
+                stored_bytes += record_bytes
+                committed += 1
+                sequence += 1
+            updated = replace(updated, stored_bytes=stored_bytes)
+            state = asdict(updated)
+            for key in ("device", "inode", "offset", "generation"):
+                del state[key]
+            cursor_write = self.connection.execute(
+                "INSERT INTO ingestion_cursors "
+                "(session_id, source_name, generation, device, inode, offset, state_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_id, source_name) DO UPDATE SET "
+                "generation=excluded.generation, device=excluded.device, inode=excluded.inode, "
+                "offset=excluded.offset, state_json=excluded.state_json "
+                "WHERE ingestion_cursors.state_json IS NOT NULL",
+                (
+                    session_id, CODEX_CURSOR_PREFIX + codex_session_id, updated.generation,
+                    updated.device, updated.inode, updated.offset, _canonical_json(state),
+                ),
+            )
+            if cursor_write.rowcount != 1:
+                raise ReplayStoreError("Codex cursor conflicts with an older capture source name")
+        return committed, updated
 
     def set_cursor(
         self,
@@ -857,9 +1312,14 @@ class ReplayStore:
         offset: int,
         last_source_sequence: int | None,
     ) -> None:
+        if source_name.startswith(CODEX_CURSOR_PREFIX):
+            raise ReplayStoreError("capture source name uses the reserved Codex namespace")
         with self.connection:
             self.connection.execute(
-                "INSERT INTO ingestion_cursors VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "INSERT INTO ingestion_cursors "
+                "(session_id, source_name, generation, device, inode, offset, "
+                "last_source_sequence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(session_id, source_name) DO UPDATE SET "
                 "generation=excluded.generation, device=excluded.device, inode=excluded.inode, "
                 "offset=excluded.offset, last_source_sequence=excluded.last_source_sequence",

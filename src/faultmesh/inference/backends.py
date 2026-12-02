@@ -8,6 +8,7 @@ import platform
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,13 @@ class InferenceBackend(Protocol):
     def generate(self, prompt: str, json_schema: dict[str, Any]) -> BackendResult: ...
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        return None
+
+
 class LlamaCppServerBackend:
     """llama.cpp OpenAI-compatible HTTP adapter; only localhost is allowed by default."""
 
@@ -42,11 +50,30 @@ class LlamaCppServerBackend:
         timeout_seconds: int = 120,
         max_output_tokens: int = 2_048,
         allow_remote_endpoint: bool = False,
+        direct_loopback: bool = False,
+        system_prompt: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.max_output_tokens = max_output_tokens
+        self.system_prompt = system_prompt
+        if api_key and not direct_loopback:
+            raise ValueError("a local inference key requires direct loopback")
+        self.api_key = api_key
+        self._direct_opener = None
+        if direct_loopback:
+            parsed = urllib.parse.urlsplit(endpoint)
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in {"127.0.0.1", "::1"}
+                or parsed.username is not None
+            ):
+                raise ValueError("direct inference requires a loopback HTTP endpoint")
+            self._direct_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirect(),
+            )
         if not allow_remote_endpoint and not any(
             endpoint.startswith(prefix)
             for prefix in ("http://127.0.0.1:", "http://localhost:", "http://[::1]:")
@@ -65,9 +92,12 @@ class LlamaCppServerBackend:
         *,
         max_output_tokens: int,
     ) -> BackendResult:
+        messages = [{"role": "user", "content": prompt}]
+        if self.system_prompt:
+            messages.insert(0, {"role": "system", "content": self.system_prompt})
         payload = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": 0,
             "max_tokens": max_output_tokens,
             "response_format": {
@@ -75,15 +105,19 @@ class LlamaCppServerBackend:
                 "json_schema": {"name": "scout_response", "schema": json_schema},
             },
         }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         request = urllib.request.Request(
             self.endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         started = time.perf_counter()
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:  # noqa: S310
+            opener = self._direct_opener.open if self._direct_opener else urllib.request.urlopen
+            with opener(request, timeout=self.timeout_seconds) as response:  # noqa: S310
                 body = json.load(response)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"llama.cpp server inference failed: {exc}") from exc

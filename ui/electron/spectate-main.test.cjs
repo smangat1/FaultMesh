@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
+const { resolveBackend } = require('./backend.cjs');
 
 const {
   CHANNELS,
@@ -15,6 +16,35 @@ const {
   attachSpectateBridge,
   validateSpectateRecord,
 } = require('./spectate-main.cjs');
+
+test('backend resolution uses an explicit executable or a virtual environment without PATH', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'faultmesh checkout '));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const makeExecutable = (...parts) => {
+    const file = path.join(root, ...parts);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '', { mode: 0o700 });
+    return file;
+  };
+  const onPath = makeExecutable('path', 'faultmesh');
+  const env = { PATH: path.dirname(onPath) };
+  assert.throws(() => resolveBackend({ root, env }), /backend is missing/);
+
+  const active = makeExecutable('active', 'bin', 'faultmesh');
+  env.VIRTUAL_ENV = path.join(root, 'active');
+  assert.equal(resolveBackend({ root, env, platform: 'darwin' }), active);
+  const local = makeExecutable('.venv', 'bin', 'faultmesh');
+  assert.equal(resolveBackend({ root, env, platform: 'darwin' }), local);
+  const windows = makeExecutable('.venv', 'Scripts', 'faultmesh.exe');
+  assert.equal(resolveBackend({ root, env, platform: 'win32' }), windows);
+
+  env.FAULTMESH_EXECUTABLE = active;
+  assert.equal(resolveBackend({ root, env }), active);
+  for (const invalid of ['faultmesh', path.dirname(local), path.join(root, 'missing')]) {
+    env.FAULTMESH_EXECUTABLE = invalid;
+    assert.throws(() => resolveBackend({ root, env }), /FAULTMESH_EXECUTABLE/);
+  }
+});
 
 function sessionStarted(sequence = 1) {
   return {
@@ -85,6 +115,29 @@ test('record validation rejects unknown event names and fields', () => {
     () => validateSpectateRecord({ ...sessionStarted(), renderer_path: '/tmp' }),
     /unknown fields/,
   );
+});
+
+test('record validation accepts filesystem observations without parse status', () => {
+  const record = {
+    schema_version: 'spectate-1.1',
+    session_id: 'session-test',
+    sequence: 2,
+    emitted_at: '2026-12-02T00:00:01Z',
+    observed_at: '2026-12-02T00:00:00Z',
+    event: 'file_changed',
+    event_id: 'observation-1',
+    replay_record_id: 'record-1',
+    path: 'nested/README',
+    kind: 'created',
+    previous_sha256: null,
+    new_sha256: 'a'.repeat(64),
+    changed_line_ranges: [],
+    affected_file_ids: ['file:nested/README'],
+    affected_symbol_ids: [],
+    parse_ok: null,
+  };
+  assert.deepEqual(validateSpectateRecord(record), record);
+  assert.throws(() => validateSpectateRecord({ ...record, observed_at: 'unknown' }), /timestamp/);
 });
 
 test('record validation accepts bounded relationship updates', () => {
@@ -188,6 +241,10 @@ test('IPC keeps paths in main and spawns fixed command arguments', async (contex
       CHANNELS.choose,
       CHANNELS.start,
       CHANNELS.stop,
+      CHANNELS.liveFile,
+      CHANNELS.earlierActivity,
+      CHANNELS.savedReviews,
+      CHANNELS.openSavedReview,
       CHANNELS.openRecording,
       CHANNELS.listHistory,
       CHANNELS.listPrompts,
@@ -203,12 +260,25 @@ test('IPC keeps paths in main and spawns fixed command arguments', async (contex
       CHANNELS.cancelNarration,
       CHANNELS.rerunNarration,
       CHANNELS.explainStep,
+      CHANNELS.explainCode,
       CHANNELS.summarizeSelection,
     ])
   );
   const project = await choose(value.event);
   assert.equal(project.displayName, path.basename(value.root));
   assert.equal('root' in project, false);
+  const earlier = value.ipcMain.handlers.get(CHANNELS.earlierActivity);
+  const openSaved = value.ipcMain.handlers.get(CHANNELS.openSavedReview);
+  const explainCode = value.ipcMain.handlers.get(CHANNELS.explainCode);
+  const selection = {
+    source: 'store', recording: 'untested', sequence: 1, prompt_sequence: null, path: 'src/a.py',
+    side: 'after', sha256: '5'.repeat(64), start_line: 1, start_column: 1, end_line: 1, end_column: 3,
+  };
+  await assert.rejects(explainCode(value.event, selection), /open the recording/);
+  await assert.rejects(explainCode(value.event, { ...selection, path: '../outside.py' }), /invalid/);
+  await assert.rejects(explainCode(value.event, { ...selection, prompt_sequence: 2 }), /invalid/);
+  await assert.rejects(earlier(value.event, 'untested', 12, 12), /invalid/);
+  assert.throws(() => openSaved(value.event, 'untested'), /select a listed recording/);
   await start(value.event);
 
   assert.equal(value.spawns[0][0], '/fixed/faultmesh');
@@ -371,6 +441,21 @@ test('stop, window disposal, and child crash leave no active child', async (cont
   assert.equal(value.ipcMain.handlers.size, 0);
 });
 
+test('a spectate spawn error clears the failed child so watching can be retried', async (context) => {
+  const value = harness();
+  context.after(() => {
+    value.bridge.dispose();
+    fs.rmSync(value.root, { recursive: true, force: true });
+  });
+  await value.ipcMain.handlers.get(CHANNELS.choose)(value.event);
+  const start = value.ipcMain.handlers.get(CHANNELS.start);
+  await start(value.event);
+  value.children[0].emit('error', new Error('spawn failed'));
+  value.children[0].emit('close', -2, null);
+  await start(value.event);
+  assert.equal(value.children.length, 2);
+});
+
 test('openRecording allows safe selection of recording file and returns text only', async (context) => {
   const value = harness();
   const testFile = path.join(value.root, 'recording.json');
@@ -425,7 +510,7 @@ test('listHistory spawns replay-history-list with fixed argv, no paths, and boun
         started_at: '2026-10-29T10:00:00Z',
         ended_at: '2026-10-29T10:15:00Z',
         prompt_count: 3,
-        first_prompt_preview: 'Fix [redacted: secret] bug',
+        first_prompt_preview: 'Fix [redacted: secret] bug 🙂',
         format_version: '1.0',
         parse_status: 'ok',
         unsupported_reason: null,
@@ -435,7 +520,10 @@ test('listHistory spawns replay-history-list with fixed argv, no paths, and boun
   };
 
   const child = value.children.at(-1);
-  child.stdout.emit('data', Buffer.from(JSON.stringify(mockPayload)));
+  const encoded = Buffer.from(JSON.stringify(mockPayload));
+  const split = encoded.indexOf(Buffer.from('🙂')) + 2;
+  child.stdout.emit('data', encoded.subarray(0, split));
+  child.stdout.emit('data', encoded.subarray(split));
   child.emit('close', 0, null);
 
   const result = await listPromise;
@@ -444,7 +532,7 @@ test('listHistory spawns replay-history-list with fixed argv, no paths, and boun
   assert.equal(result.roots[0].file_count, 12);
   assert.equal(result.sessions.length, 1);
   assert.equal(result.sessions[0].session_id, 'sess-1');
-  assert.equal(result.sessions[0].first_prompt_preview, 'Fix [redacted: secret] bug');
+  assert.equal(result.sessions[0].first_prompt_preview, 'Fix [redacted: secret] bug 🙂');
   assert.equal('source_file' in result.sessions[0], false);
   assert.equal('root_path' in result.roots[0], false);
   await new Promise((resolve) => setImmediate(resolve));

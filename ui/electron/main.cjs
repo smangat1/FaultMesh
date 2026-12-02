@@ -1,17 +1,18 @@
 const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron');
 const path = require('path');
+const { resolveBackend } = require('./backend.cjs');
 const { attachSpectateBridge } = require('./spectate-main.cjs');
 
 let mainWindow = null;
 let spectateBridge = null;
 
-function createWindow() {
+function createWindow(command) {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 700,
-    title: 'FaultMesh — Visual Evidence Explorer',
+    title: 'FaultMesh — Session Review',
     backgroundColor: '#0e1117',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: { x: 16, y: 16 },
@@ -30,6 +31,7 @@ function createWindow() {
     dialog,
     window: mainWindow,
     indexPath,
+    command,
     projectLinksPath: path.join(app.getPath('userData'), 'replay-project-links.json'),
   });
   mainWindow.once('closed', () => {
@@ -101,11 +103,20 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  createWindow();
+  let command;
+  try {
+    command = resolveBackend();
+  } catch (error) {
+    console.error(error.message);
+    dialog.showErrorBox('FaultMesh backend unavailable', error.message);
+    app.exit(1);
+    return;
+  }
+  createWindow(command);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      createWindow(command);
     }
   });
 });

@@ -488,7 +488,6 @@ class ThreadHistoryReader:
             )
             if item.item_type != "userMessage":
                 continue
-            user_message_count += 1
             if item.item_json is None:
                 continue
             raw_text = thread_history_item_text(item.item_json)
@@ -496,8 +495,10 @@ class ThreadHistoryReader:
                 continue
             prompt, injected = strip_injected_context(raw_text)
             injected_context_messages += injected
-            if first_user_message is None and prompt is not None:
-                first_user_message = prompt
+            if prompt and prompt.strip():
+                user_message_count += 1
+                if first_user_message is None:
+                    first_user_message = prompt
         for turn in turns:
             for value in (turn.started_at, turn.completed_at):
                 if value is not None:

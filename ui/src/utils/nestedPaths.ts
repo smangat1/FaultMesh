@@ -46,22 +46,22 @@ export function disambiguateFileNames(filePaths: string[]): Map<string, string> 
 }
 
 /**
- * Formats the live watching status line based on total Python files and folder count.
+ * Formats the live watching status line based on total text files and folder count.
  * e.g.:
- * - 0 files: "No Python files found in this folder. Pick the folder that contains your .py code."
- * - 4 files in 2 folders: "Watching 4 Python files in 2 folders"
- * - 1 file in 1 folder: "Watching 1 Python file in 1 folder"
+ * - 0 files: "No eligible text files found in this folder. Choose another project folder."
+ * - 4 files in 2 folders: "Watching 4 text files in 2 folders"
+ * - 1 file in 1 folder: "Watching 1 text file in 1 folder"
  */
 export function formatWatchingStatus(files: Array<{ path: string }>): string {
   if (!files || files.length === 0) {
-    return 'No Python files found in this folder. Pick the folder that contains your .py code.';
+    return 'No eligible text files found in this folder. Choose another project folder.';
   }
   const folderSet = new Set<string>();
   for (const f of files) {
     folderSet.add(getFileFolder(f.path));
   }
   const folderCount = folderSet.size;
-  const fileStr = `${files.length} Python ${files.length === 1 ? 'file' : 'files'}`;
+  const fileStr = `${files.length} text ${files.length === 1 ? 'file' : 'files'}`;
   const folderStr = folderCount === 1 ? '1 folder' : `${folderCount} folders`;
   return `Watching ${fileStr} in ${folderStr}`;
 }

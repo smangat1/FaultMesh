@@ -9,7 +9,7 @@ import type { GraphData } from '../types';
 
 describe('Part 3: Make the Start Easy to Understand', () => {
   describe('StartupScreen plain wording and 3-step example path', () => {
-    it('plainly states that FaultMesh works with Python projects only', () => {
+    it('describes the text-file watch scope', () => {
       render(
         <StartupScreen
           onSelectProject={vi.fn()}
@@ -18,7 +18,7 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       );
 
       expect(
-        screen.getByText('FaultMesh works with Python projects only (it reads your .py files).')
+        screen.getByText('FaultMesh watches bounded UTF-8 text files in your project.')
       ).toBeDefined();
     });
 
@@ -55,7 +55,7 @@ describe('Part 3: Make the Start Easy to Understand', () => {
   });
 
   describe('LiveEntranceScreen honest snapshot handling', () => {
-    it('displays honest Watching N Python files when files exist', () => {
+    it('displays honest Watching N text files when files exist', () => {
       render(
         <LiveEntranceScreen
           projectName="my-python-app"
@@ -67,12 +67,12 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       );
 
       expect(
-        screen.getByText('Watching 12 Python files (saved changes update live)')
+        screen.getByText('Watching 12 text files (saved changes update live)')
       ).toBeDefined();
-      expect(screen.getByText('12 Python files, 45 nodes')).toBeDefined();
+      expect(screen.getByText('12 text files, 45 nodes')).toBeDefined();
     });
 
-    it('displays honest error banner and Pick another folder button when 0 Python files found', () => {
+    it('displays honest error banner and Pick another folder button when 0 eligible text files found', () => {
       const onSelectAnotherProject = vi.fn();
       const onBackToSelector = vi.fn();
 
@@ -89,13 +89,13 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       );
 
       // Verify header status reflects 0 files
-      expect(screen.getByText('0 Python files found')).toBeDefined();
+      expect(screen.getByText('0 eligible text files found')).toBeDefined();
 
       // Verify banner
       const banner = screen.getByTestId('no-python-files-banner');
       expect(banner).toBeDefined();
       expect(
-        screen.getByText('No Python files found in this folder. Pick the folder that contains your .py code.')
+        screen.getByText('No eligible text files found in this folder. Choose another project folder.')
       ).toBeDefined();
 
       // Click "Pick another folder"
@@ -124,14 +124,14 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       expect(screen.getByTestId('files-help-banner')).toBeDefined();
       expect(
         screen.getByText(
-          /Files shows all Python files in this folder and their save recency\. Click a file to view symbols/i
+          /Files shows observed text files in this folder and their save recency\. Click a file to view symbols/i
         )
       ).toBeDefined();
 
       // Empty state notice
       const emptyState = screen.getByTestId('files-empty-state');
       expect(emptyState).toBeDefined();
-      expect(screen.getByText('No Python files found in this folder')).toBeDefined();
+      expect(screen.getByText('No eligible text files found in this folder')).toBeDefined();
 
       // When files are present, empty state disappears
       rerender(
@@ -196,7 +196,7 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       // Empty state notice when 0 files
       expect(screen.getByTestId('map-empty-state')).toBeDefined();
       expect(
-        screen.getByText('No Python files found in this folder. Pick the folder that contains your .py code.')
+        screen.getByText('No eligible text files found in this folder. Choose another project folder.')
       ).toBeDefined();
 
       // When files are present, empty state notice disappears and 1-line guide banner is rendered
@@ -252,7 +252,7 @@ describe('Part 3: Make the Start Easy to Understand', () => {
       expect(screen.getByTestId('map-help-banner')).toBeDefined();
       expect(
         screen.getByText(
-          /Map shows your Python files and static call links\. Click any file or function to trace connections/i
+          /Map shows files and any available static links\. Click any file or function to trace connections/i
         )
       ).toBeDefined();
     });

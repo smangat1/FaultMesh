@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,7 +26,10 @@ from faultmesh.replay.models import (
 )
 from faultmesh.replay.privacy import redact_history_text, redact_history_value
 
-KNOWN_CODEX_FORMAT_VERSIONS = frozenset({"0.164.0-alpha.11.1", "0.165.0-alpha.1.2"})
+PAGINATED_CODEX_VERSION = "0.171.0-alpha.13.2"
+KNOWN_CODEX_FORMAT_VERSIONS = frozenset({
+    "0.164.0-alpha.11.1", "0.165.0-alpha.1.2", PAGINATED_CODEX_VERSION,
+})
 HISTORY_PROVENANCE = "history_import"
 DEFAULT_MAX_SOURCE_BYTES = 64 * 1024 * 1024
 
@@ -47,6 +51,7 @@ _KNOWN_EVENT_TYPES = {
 }
 _KNOWN_RESPONSE_TYPES = {
     "additional_tools",
+    "configuration_update",
     "custom_tool_call",
     "custom_tool_call_output",
     "function_call",
@@ -59,6 +64,7 @@ _KNOWN_NON_STEP_ITEMS = {
     "ContextCompaction",
     "Extension",
     "ImageView",
+    "Plan",
     "Reasoning",
 }
 _WRITE_COMMAND = re.compile(
@@ -356,42 +362,80 @@ def _nearest_event_times(lines: list[_Line], fallback: datetime) -> dict[int, da
     return output
 
 
-def _user_message_texts(lines: list[_Line]) -> tuple[dict[int, str | None], int]:
-    """Return real prompt text by offset and count messages containing injected context."""
-    prompts: dict[int, str | None] = {}
+def _user_message_texts(
+    lines: list[_Line], *, paginated: bool,
+) -> tuple[dict[int, str], int, set[int]]:
+    """Select prompt records using the same rules for discovery and replay."""
+    candidates: list[tuple[int, str, bool, str | None, str | None]] = []
     injected_count = 0
-    for line in lines:
+    current_turn = None
+    for line, next_turn in zip(lines, _next_turn_ids(lines), strict=True):
         value = line.value
         if value is None:
             continue
         payload = value.get("payload")
-        candidate: dict[str, object] | None = None
-        if (
-            value.get("type") == "response_item"
-            and isinstance(payload, dict)
-            and payload.get("type") == "message"
-            and payload.get("role") == "user"
-        ):
-            candidate = payload
-        elif (
-            value.get("type") == "event_msg"
-            and isinstance(payload, dict)
-            and payload.get("type") == "item_completed"
-        ):
+        if not isinstance(payload, dict):
+            continue
+        typed = value.get("type") == "event_msg"
+        if typed and payload.get("type") in ("task_started", "task_complete", "turn_aborted"):
+            current_turn = _turn_id(payload) if payload.get("type") == "task_started" else None
+            continue
+        candidate = None
+        if typed and payload.get("type") == "item_completed":
             item = payload.get("item")
             if isinstance(item, dict) and item.get("type") == "UserMessage":
                 candidate = item
-        if candidate is None:
-            continue
-        raw_text = _text_content(candidate)
-        if raw_text is None:
-            prompts[line.offset] = None
+        elif (value.get("type") == "response_item" and payload.get("type") == "message"
+              and payload.get("role") == "user"):
+            candidate = payload
+        if candidate is None or (raw_text := _text_content(candidate)) is None:
             continue
         prompt, injected = strip_injected_context(raw_text)
-        prompts[line.offset] = prompt
-        if injected:
-            injected_count += 1
-    return prompts, injected_count
+        injected_count += int(injected)
+        if prompt and prompt.strip() and (typed or not paginated):
+            candidates.append((
+                line.offset, prompt, typed, _source_item_id(candidate),
+                _turn_id(payload) or current_turn or next_turn,
+            ))
+
+    # Older logs mirror user messages in both channels. Match occurrences within each
+    # turn so identical requests in separate turns are preserved.
+    legacy: Counter[tuple[str | None, str]] = Counter()
+    raw_ids: set[str] = set()
+    for _, text, typed, identity, turn in candidates:
+        if typed or (identity is not None and identity in raw_ids):
+            continue
+        if identity is not None:
+            raw_ids.add(identity)
+        legacy[turn, text] += 1
+    prompts: dict[int, str] = {}
+    duplicates: set[int] = set()
+    seen: set[str] = set()
+    for offset, text, typed, identity, turn in candidates:
+        mirror = typed and (identity in raw_ids or legacy[turn, text] > 0)
+        if mirror and legacy[turn, text]:
+            legacy[turn, text] -= 1
+        if mirror or (identity is not None and identity in seen):
+            duplicates.add(offset)
+            continue
+        if identity is not None:
+            seen.add(identity)
+        prompts[offset] = text
+    return prompts, injected_count, duplicates
+
+
+def supported_codex_history(version: str | None, history_mode: object) -> bool:
+    return version in KNOWN_CODEX_FORMAT_VERSIONS and (
+        version != PAGINATED_CODEX_VERSION or history_mode == "paginated"
+    )
+
+
+def codex_prompt_preview_inputs(
+    values: list[dict[str, object]], *, paginated: bool,
+) -> tuple[list[str], int]:
+    lines = [_Line(offset=index, value=value) for index, value in enumerate(values)]
+    prompts, injected, _ = _user_message_texts(lines, paginated=paginated)
+    return list(prompts.values()), injected
 
 
 def _unsupported_result(
@@ -584,7 +628,9 @@ def parse_codex_history(
     )
     cwd_value = metadata.get("cwd")
     cwd = cwd_value if isinstance(cwd_value, str) and cwd_value else None
-    if format_version not in KNOWN_CODEX_FORMAT_VERSIONS:
+    if format_version is None or not supported_codex_history(
+        format_version, metadata.get("history_mode")
+    ):
         return _unsupported_result(
             source,
             source_digest=source_digest,
@@ -623,14 +669,9 @@ def parse_codex_history(
     unsupported = 0
     next_turn_ids = _next_turn_ids(lines)
     completed_tool_call_ids = _completed_tool_call_ids(lines)
-    user_message_texts, injected_context_messages = _user_message_texts(lines)
-    canonical_prompt_texts = {
-        text
-        for line in lines
-        if line.value is not None and line.value.get("type") == "response_item"
-        for text in [user_message_texts.get(line.offset)]
-        if text is not None
-    }
+    user_message_texts, injected_context_messages, prompt_duplicates = _user_message_texts(
+        lines, paginated=format_version == PAGINATED_CODEX_VERSION,
+    )
     current_turn_id: str | None = None
 
     for index, line in enumerate(lines):
@@ -652,6 +693,9 @@ def parse_codex_history(
             continue
         value = line.value
         assert value is not None
+        if line.offset in prompt_duplicates:
+            duplicate_items += 1
+            continue
         top_type = value.get("type")
         payload = value.get("payload")
         if not isinstance(top_type, str) or top_type not in _KNOWN_TOP_LEVEL_TYPES:
@@ -701,18 +745,7 @@ def parse_codex_history(
                 continue
             if response_type == "message" and payload.get("role") == "user":
                 text = user_message_texts.get(line.offset)
-                if text is None:
-                    if line.offset not in user_message_texts:
-                        builder.add(
-                            line=line,
-                            value=value,
-                            record_type=RecordKind.GAP,
-                            completeness=Completeness.MISSING,
-                            source_item_id=item_id,
-                            gap_reason="user_message_text_missing",
-                        )
-                        gaps += 1
-                else:
+                if text is not None:
                     clean_text, redaction_types, truncated = _clean_text(
                         text, session.limits.max_text_field_bytes
                     )
@@ -722,17 +755,19 @@ def parse_codex_history(
                         record_type=RecordKind.CHECKPOINT,
                         completeness=Completeness.PARTIAL,
                         source_item_id=item_id,
-                        turn_id=next_turn_ids[index],
+                        turn_id=current_turn_id or next_turn_ids[index],
                         prompt_id=item_id,
                         prompt_text=clean_text,
                         redaction_types=redaction_types,
                         redaction_applied=redaction_types is not None,
                         truncated=truncated,
                     )
-                if item_id is not None:
+                if item_id is not None and format_version != PAGINATED_CODEX_VERSION:
                     seen_item_ids.add(item_id)
                 continue
-            if response_type in {"message", "reasoning", "additional_tools"}:
+            if response_type in {
+                "message", "reasoning", "additional_tools", "configuration_update",
+            }:
                 if item_id is not None:
                     seen_item_ids.add(item_id)
                 continue
@@ -825,9 +860,7 @@ def parse_codex_history(
 
         if item_type == "UserMessage":
             text = user_message_texts.get(line.offset)
-            if text is not None and text in canonical_prompt_texts:
-                duplicate_items += 1
-            elif text is not None:
+            if text is not None:
                 clean_text, redaction_types, truncated = _clean_text(
                     text, session.limits.max_text_field_bytes
                 )
@@ -844,17 +877,6 @@ def parse_codex_history(
                     redaction_applied=redaction_types is not None,
                     truncated=truncated,
                 )
-            elif line.offset not in user_message_texts:
-                builder.add(
-                    line=line,
-                    value=value,
-                    record_type=RecordKind.GAP,
-                    completeness=Completeness.MISSING,
-                    source_item_id=item_id,
-                    turn_id=turn_id,
-                    gap_reason="user_message_text_missing",
-                )
-                gaps += 1
         elif item_type == "CommandExecution":
             raw_command = _command_text(item)
             if raw_command is None:

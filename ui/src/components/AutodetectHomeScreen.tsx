@@ -26,7 +26,6 @@ import type {
 } from '../spectate/types';
 import type { RunSummary } from '../types';
 import { FirstUseTipOverlay, SCREEN_DEFAULT_STEPS } from './FirstUseTipOverlay';
-import { isScreenTipSeen } from '../utils/firstUseTipsStorage';
 import { WatchProjectPrompt } from './WatchProjectPrompt';
 import type { ProjectChoice } from '../spectate/types';
 import {
@@ -57,6 +56,7 @@ export interface AutodetectHomeScreenProps {
   onSelectTool?: (tool: string | null) => void;
   initialSelectedTool?: string | null;
   showWatchProjectPrompt?: boolean;
+  restoredSessionId?: string | null;
 }
 
 export function formatRelativeTime(isoString?: string | null): string {
@@ -83,12 +83,6 @@ export function formatToolDisplayName(tool: string): string {
   if (tool === 'codex') return 'Codex';
   if (tool === 'claude_code') return 'Claude Code';
   return tool.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-export interface DatedHistorySessions {
-  key: string;
-  label: string;
-  sessions: HistorySession[];
 }
 
 const TEST_OBSERVATION_RANK: Record<HistoryPromptSummary['test_observation'], number> = {
@@ -138,32 +132,8 @@ export function groupHistoryPromptRows(
   );
 }
 
-export function groupSessionsByLocalDate(
-  sessions: HistorySession[],
-  now: Date = new Date(),
-): DatedHistorySessions[] {
-  const dayKey = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-  const todayKey = dayKey(now);
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  const yesterdayKey = dayKey(yesterday);
-  const groups = new Map<string, DatedHistorySessions>();
-  for (const session of sessions) {
-    const parsed = new Date(session.started_at || session.ended_at);
-    const valid = !Number.isNaN(parsed.getTime());
-    const key = valid ? dayKey(parsed) : 'unknown-date';
-    const label = !valid
-      ? 'Date unavailable'
-      : key === todayKey
-      ? 'Today'
-      : key === yesterdayKey
-      ? 'Yesterday'
-      : parsed.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-    const group = groups.get(key) || { key, label, sessions: [] };
-    group.sessions.push(session);
-    groups.set(key, group);
-  }
-  return Array.from(groups.values());
+function activityTime(session: HistorySession): number {
+  return Date.parse(session.ended_at) || Date.parse(session.started_at) || 0;
 }
 
 export function sanitizeParentDirectory(parent?: string | null): string | null {
@@ -198,10 +168,11 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
   onSelectTool,
   initialSelectedTool = null,
   showWatchProjectPrompt = false,
+  restoredSessionId = null,
 }) => {
   const [internalSelectedTool, setInternalSelectedTool] = useState<string | null>(initialSelectedTool);
   const activeTool = propSelectedTool !== undefined ? propSelectedTool : internalSelectedTool;
-  const [showTips, setShowTips] = useState<boolean>(() => !isScreenTipSeen('home'));
+  const [showTips, setShowTips] = useState(false);
   const [showWatchPrompt, setShowWatchPrompt] = useState<boolean>(() => (
     showWatchProjectPrompt && !isHomeWatchPromptDismissed()
   ));
@@ -268,7 +239,13 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(!cachedRoots);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [importingSessionId, setImportingSessionId] = useState<string | null>(null);
-  const [importError, setImportError] = useState<{ sessionId: string; message: string } | null>(null);
+  const [importError, setImportError] = useState<{
+    sessionId: string;
+    tool: string;
+    focusSequence?: number;
+    source: 'history' | 'replay_store';
+    message: string;
+  } | null>(null);
   const [playgroundExpanded, setPlaygroundExpanded] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
   const [showHiddenByTool, setShowHiddenByTool] = useState<Record<string, boolean>>({});
@@ -401,6 +378,9 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
     } catch (err) {
       setImportError({
         sessionId,
+        tool,
+        focusSequence,
+        source,
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -408,56 +388,54 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
     }
   };
 
-  const toggleSession = async (session: HistorySession) => {
-    const isExpanded = expandedSessionIds.has(session.session_id);
-    setExpandedSessionIds((current) => {
-      const next = new Set(current);
-      if (isExpanded) next.delete(session.session_id);
-      else next.add(session.session_id);
-      return next;
-    });
-    if (isExpanded || promptsBySession[session.session_id]) return;
+  const promptRequests = useRef(new Set<string>());
+  const loadSessionPrompts = useCallback(async (session: HistorySession) => {
+    const key = `${session.tool}:${session.session_id}`;
     const bridge = window.faultmeshSpectate;
-    if (!bridge?.listPrompts) {
-      setPromptsBySession((current) => ({
-        ...current,
-        [session.session_id]: [{
-          prompt_id: `fallback:${session.session_id}`,
-          first_line: session.first_prompt_preview,
-          start_sequence: 1,
-          end_sequence: 1,
-          changed_files: [],
-          changed_file_count: 0,
-          started_at: session.started_at,
-          ended_at: session.ended_at,
-          test_observation: 'not_observed',
-          grouping: 'recorded_events',
-        }],
-      }));
-      return;
-    }
-    setPromptLoadingIds((current) => new Set(current).add(session.session_id));
+    if (promptRequests.current.has(key) || !bridge?.listPrompts) return;
+    promptRequests.current.add(key);
+    setPromptLoadingIds((current) => new Set(current).add(key));
     setPromptErrors((current) => {
       const next = { ...current };
-      delete next[session.session_id];
+      delete next[key];
       return next;
     });
     try {
       const result = await bridge.listPrompts(session.session_id, session.tool);
-      setPromptsBySession((current) => ({ ...current, [session.session_id]: result.prompts }));
+      setPromptsBySession((current) => ({ ...current, [key]: result.prompts }));
     } catch (error) {
+      promptRequests.current.delete(key);
       setPromptErrors((current) => ({
         ...current,
-        [session.session_id]: error instanceof Error ? error.message : String(error),
+        [key]: error instanceof Error ? error.message : String(error),
       }));
     } finally {
       setPromptLoadingIds((current) => {
         const next = new Set(current);
-        next.delete(session.session_id);
+        next.delete(key);
         return next;
       });
     }
+  }, []);
+
+  const toggleSession = (session: HistorySession) => {
+    const key = `${session.tool}:${session.session_id}`;
+    const expanded = expandedSessionIds.has(key);
+    setExpandedSessionIds(expanded ? new Set() : new Set([key]));
+    if (!expanded) void loadSessionPrompts(session);
   };
+
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || !restoredSessionId || !activeTool) return;
+    const session = sessions.find((item) => item.tool === activeTool && item.session_id === restoredSessionId);
+    if (!session) return;
+    restored.current = true;
+    const folderKey = `${session.tool}:${session.project_group_key}`;
+    if (!expandedKeys.has(folderKey)) toggleFolder(folderKey);
+    setExpandedSessionIds(new Set([`${session.tool}:${session.session_id}`]));
+    void loadSessionPrompts(session);
+  }, [activeTool, expandedKeys, loadSessionPrompts, restoredSessionId, sessions, toggleFolder]);
 
   const handleCopyCmd = () => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -498,14 +476,8 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
 
       const projects = Array.from(projectMap.entries()).map(([groupKey, sessList]) => {
         // Sort sessions newest first with stable session_id tie break
-        const sortedSessions = [...sessList].sort((a, b) => {
-          const tA = new Date(a.started_at || a.ended_at).getTime() || 0;
-          const tB = new Date(b.started_at || b.ended_at).getTime() || 0;
-          if (tB !== tA) return tB - tA;
-          return a.session_id.localeCompare(b.session_id);
-        });
-
-        const latestTime = sortedSessions.length > 0 ? new Date(sortedSessions[0].started_at || sortedSessions[0].ended_at).getTime() || 0 : 0;
+        const sortedSessions = [...sessList].sort((a, b) => activityTime(b) - activityTime(a));
+        const latestTime = sortedSessions.length ? activityTime(sortedSessions[0]) : 0;
         const displayName = sortedSessions[0]?.project_display_name || groupKey;
         const isSystemTemp = sortedSessions.some((s) => s.project_visibility === 'system_temp');
         const rawParentSession = sortedSessions.find(
@@ -622,30 +594,7 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
               <h1 className="faultmesh-wordmark" style={{ margin: 0 }}>
                 FaultMesh
               </h1>
-              <span
-                style={{
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  color: '#94a3b8',
-                  backgroundColor: '#1e2638',
-                  padding: '2px 8px',
-                  borderRadius: '12px',
-                  letterSpacing: '0.02em',
-                }}
-              >
-                Local sessions
-              </span>
             </div>
-            <p
-              style={{
-                margin: 0,
-                fontSize: '13px',
-                color: 'var(--text-secondary)',
-                lineHeight: '1.4',
-              }}
-            >
-              Recorded coding sessions found on this machine.
-            </p>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -772,6 +721,15 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
             {searchError && (
               <div className="history-search-state is-error" role="alert">
                 Search unavailable: {searchError}
+              </div>
+            )}
+            {importingSessionId && <p role="status">Opening recording…</p>}
+            {importError && (
+              <div className="history-search-state is-error" role="alert">
+                Import failed: {importError.message}
+                <button type="button" onClick={() => void handlePromptClick(
+                  importError.sessionId, importError.tool, importError.focusSequence, importError.source,
+                )}>Retry</button>
               </div>
             )}
             {searchLoading && !searchResult && (
@@ -907,7 +865,7 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
               No recorded sessions found
             </h2>
             <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)', maxWidth: '420px', lineHeight: '1.4' }}>
-              FaultMesh detected no active Codex or Claude Code history folders on this machine. You can open a recorded export (.json) or watch a Python codebase live.
+              FaultMesh detected no active Codex or Claude Code history folders on this machine. You can open a recorded export (.json) or watch a project live.
             </p>
           </div>
         ) : activeTool !== null ? (
@@ -982,21 +940,6 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                       <span style={{ fontSize: '18px', fontWeight: 600, color: '#ffffff' }}>
                         {formatToolDisplayName(root.tool)}
                       </span>
-                      {root.tool === 'claude_code' && (
-                        <span
-                          style={{
-                            fontSize: '10px',
-                            fontWeight: 600,
-                            padding: '1px 6px',
-                            backgroundColor: '#232b3b',
-                            color: '#94a3b8',
-                            borderRadius: '4px',
-                            border: '1px solid #334155',
-                          }}
-                        >
-                          Synthetic contract only
-                        </span>
-                      )}
                     </div>
                   </div>
 
@@ -1171,29 +1114,20 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                   gap: '4px',
                                 }}
                               >
-                                {groupSessionsByLocalDate(proj.sessions).map((dateGroup) => (
-                                  <section
-                                    key={dateGroup.key}
-                                    data-testid={`date-folder-${folderKey}-${dateGroup.key}`}
-                                    className="history-date-folder"
-                                  >
-                                    <div className="history-date-folder-label">
-                                      <Folder size={12} aria-hidden="true" />
-                                      <span>{dateGroup.label}</span>
-                                    </div>
-                                    {dateGroup.sessions.map((sess) => {
+                                {proj.sessions.map((sess) => {
+                                      const sessionKey = `${sess.tool}:${sess.session_id}`;
                                       const isImporting = importingSessionId === sess.session_id;
-                                      const hasError = importError?.sessionId === sess.session_id;
-                                      const isSessionExpanded = expandedSessionIds.has(sess.session_id);
-                                      const hasSourceTitle = Boolean(sess.source_title?.trim());
-                                      const primaryTitle = hasSourceTitle
-                                        ? sess.source_title!
-                                        : (sess.first_prompt_preview || 'Untitled session');
-                                      const loadedPrompts = promptsBySession[sess.session_id];
-                                      const promptRows = groupHistoryPromptRows(loadedPrompts || []);
-                                      const promptCount = loadedPrompts
-                                        ? promptRows.length
-                                        : sess.prompt_count;
+                                      const hasError = importError?.sessionId === sess.session_id && importError.tool === sess.tool;
+                                      const isSessionExpanded = expandedSessionIds.has(sessionKey);
+                                      const sourceTitle = sess.source_title?.trim();
+                                      const preview = sess.first_prompt_preview?.trim() || sess.catalog_first_user_message_preview?.trim();
+                                      const primaryTitle = sourceTitle && !/^untitled(?: session)?$/i.test(sourceTitle)
+                                        ? sourceTitle : preview || 'Untitled session';
+                                      const loadedPrompts = promptsBySession[sessionKey];
+                                      const promptRows = groupHistoryPromptRows(loadedPrompts || [])
+                                        .filter((prompt) => Boolean(prompt.first_line?.trim()));
+                                      const promptCount = sess.parse_status === 'unsupported'
+                                        ? null : loadedPrompts ? promptRows.length : sess.prompt_count;
                                       return (
                                         <div key={sess.session_id} className="history-session-branch">
                                           <button
@@ -1210,15 +1144,16 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                             </span>
                                             <span className="history-session-copy">
                                               <span data-testid="session-title" title={primaryTitle}>{primaryTitle}</span>
-                                              {hasSourceTitle && sess.first_prompt_preview && (
-                                                <span data-testid="session-preview-secondary">{sess.first_prompt_preview}</span>
+                                              {preview && preview !== primaryTitle && (
+                                                <span data-testid="session-preview-secondary">{preview}</span>
                                               )}
                                               <span className="history-session-meta">
                                                 <span data-testid="session-prompt-count">
-                                                  {promptCount} {promptCount === 1 ? 'prompt' : 'prompts'}
+                                                  {promptCount === null ? 'Prompts unavailable'
+                                                    : `${promptCount} ${promptCount === 1 ? 'prompt' : 'prompts'}`}
                                                 </span>
-                                                <span data-testid="session-time" title={sess.started_at || sess.ended_at}>
-                                                  {formatRelativeTime(sess.started_at || sess.ended_at)}
+                                                <span data-testid="session-time" title={sess.ended_at || sess.started_at}>
+                                                  {formatRelativeTime(sess.ended_at || sess.started_at)}
                                                 </span>
                                                 {sess.history_state === 'archived' && (
                                                   <span data-testid="session-history-state-archived">archived</span>
@@ -1241,18 +1176,31 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                           </button>
                                           {isSessionExpanded && (
                                             <div className="history-prompt-list" data-testid={`session-prompts-${sess.session_id}`}>
-                                              {promptLoadingIds.has(sess.session_id) && (
+                                              {promptLoadingIds.has(sessionKey) && (
                                                 <div className="history-prompt-state" role="status">Loading prompts…</div>
                                               )}
-                                              {promptErrors[sess.session_id] && (
+                                              {promptErrors[sessionKey] && (
                                                 <div className="history-prompt-state" role="alert">
-                                                  Prompt list unavailable: {promptErrors[sess.session_id]}
+                                                  Prompt list unavailable: {promptErrors[sessionKey]}
+                                                  <button type="button" onClick={() => void loadSessionPrompts(sess)}>Retry</button>
                                                 </div>
                                               )}
-                                              {!promptLoadingIds.has(sess.session_id)
-                                                && !promptErrors[sess.session_id]
+                                              {!promptLoadingIds.has(sessionKey)
+                                                && !promptErrors[sessionKey]
                                                 && promptRows.length === 0 && (
-                                                <div className="history-prompt-state">No recorded prompts are available.</div>
+                                                <div className="history-prompt-state">
+                                                  {sess.parse_status === 'unsupported'
+                                                    ? 'Prompt history is unavailable for this recording.'
+                                                    : 'No recorded prompts are available.'}
+                                                </div>
+                                              )}
+                                              {(!window.faultmeshSpectate?.listPrompts
+                                                || (loadedPrompts && promptRows.length === 0)
+                                                || (sess.parse_status === 'unsupported' && promptErrors[sessionKey])) && (
+                                                <button type="button" className="btn-ghost"
+                                                  onClick={() => void handlePromptClick(sess.session_id, sess.tool)}>
+                                                  Open recording
+                                                </button>
                                               )}
                                               {promptRows.map((prompt, promptIndex) => (
                                                 <button
@@ -1268,12 +1216,12 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                                 >
                                                   <span className="history-prompt-index">{promptIndex + 1}</span>
                                                   <span className="history-prompt-copy">
-                                                    <span>{prompt.first_line || `Prompt recorded at step ${prompt.start_sequence}`}</span>
+                                                    <span>{prompt.first_line || `Recorded activity at step ${prompt.start_sequence}`}</span>
                                                     <span>
                                                       {prompt.changed_file_count === 0
                                                         ? 'No recorded file changes'
                                                         : `${prompt.changed_file_count} ${prompt.changed_file_count === 1 ? 'file' : 'files'} changed`}
-                                                      {prompt.grouping === 'recorded_events' ? ' · grouped from recorded events' : ''}
+                                                      {prompt.test_observation === 'passed' ? ' · Tests passed' : prompt.test_observation === 'failed' ? ' · Tests failed' : ''}
                                                     </span>
                                                   </span>
                                                 </button>
@@ -1288,7 +1236,8 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                                 onClick={() => void handlePromptClick(
                                                   sess.session_id,
                                                   sess.tool,
-                                                  promptRows[0]?.start_sequence,
+                                                  importError.focusSequence,
+                                                  importError.source,
                                                 )}
                                               >
                                                 Retry
@@ -1297,9 +1246,7 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                                           )}
                                         </div>
                                       );
-                                    })}
-                                  </section>
-                                ))}
+                                })}
                               </div>
                             )}
                           </div>
@@ -1389,13 +1336,13 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                     backgroundColor: '#151922',
                     border: '1px solid #262f3f',
                     borderRadius: 'var(--radius-md)',
-                    padding: '24px',
+                    padding: '14px',
                     display: 'flex',
                     flexDirection: 'column',
                     justifyContent: 'space-between',
                     cursor: 'pointer',
                     transition: 'border-color 0.15s ease, background-color 0.15s ease',
-                    minHeight: '170px',
+                    minHeight: '110px',
                     outline: 'none',
                   }}
                   onMouseEnter={(e) => {
@@ -1428,21 +1375,6 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                           {formatToolDisplayName(root.tool)}
                         </span>
                       </div>
-                      {root.tool === 'claude_code' && (
-                        <span
-                          style={{
-                            fontSize: '10px',
-                            fontWeight: 600,
-                            padding: '2px 8px',
-                            backgroundColor: '#232b3b',
-                            color: '#94a3b8',
-                            borderRadius: '4px',
-                            border: '1px solid #334155',
-                          }}
-                        >
-                          Synthetic contract only
-                        </span>
-                      )}
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -1721,7 +1653,7 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                   lineHeight: '1.45',
                 }}
               >
-                FaultMesh works with Python projects only (it reads your .py files).
+                FaultMesh watches bounded UTF-8 text files in your project.
               </p>
               <p
                 style={{
@@ -1785,7 +1717,7 @@ export const AutodetectHomeScreen: React.FC<AutodetectHomeScreenProps> = ({
                   Click <strong>Select project</strong> above and choose the copied folder (<code>faultmesh-playground</code>).
                 </li>
                 <li>
-                  Open and save any edit to a <code>.py</code> file in your editor to see changes appear live.
+                  Open and save an edit to a text file in your editor to see changes appear live.
                 </li>
               </ol>
             </div>

@@ -31,6 +31,13 @@ function isValidIsoDate(str: unknown): boolean {
   return !Number.isNaN(time);
 }
 
+function codePointLength(text: string): number {
+  // The Python export measures transcript offsets in Unicode code points.
+  let length = 0;
+  for (const _ of text) length++;
+  return length;
+}
+
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
 
 /**
@@ -139,7 +146,7 @@ export function validateReplayExport(
         if (
           typeof text !== 'string'
           || span.start_offset !== 0
-          || span.end_offset !== text.length
+          || span.end_offset !== codePointLength(text)
           || !['prompt', 'agent_message', 'command_output'].includes(String(span.kind))
         ) {
           errors.push({ path: `transcript_spans.${index}`, message: 'Transcript span text, offsets, or kind are invalid' });

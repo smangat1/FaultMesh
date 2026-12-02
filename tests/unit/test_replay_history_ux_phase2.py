@@ -153,6 +153,8 @@ def test_reconstructs_add_move_and_delete_from_synthetic_recorded_patches(
         ("old.py", "deleted"),
         ("new.py", "added"),
     }
+    assert next(item for item in moved if item.path == "new.py").renamed_from == "old.py"
+    assert next(item for item in moved if item.path == "old.py").renamed_from is None
     assert all(
         item.file_state == "reconstructed_from_current_checkout_unverified"
         for item in moved

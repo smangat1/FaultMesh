@@ -290,6 +290,15 @@ def _content_blocks(content: object, block_type: str) -> list[dict[str, object]]
     ]
 
 
+def claude_user_prompt(value: dict[str, object]) -> str | None:
+    if value.get("type") != "user" or value.get("isMeta") is True:
+        return None
+    message = value.get("message")
+    content = message.get("content") if isinstance(message, dict) else value.get("content")
+    text = content if isinstance(content, str) else "\n".join(_text_blocks(content))
+    return text if text.strip() else None
+
+
 def _entry_flags(value: dict[str, object]) -> list[str]:
     flags: list[str] = []
     if value.get("isSidechain") is True:
@@ -593,11 +602,8 @@ def parse_claude_history(
             continue
 
         if record_type == "user":
-            texts = _text_blocks(content)
-            if isinstance(content, str):
-                texts = [content]
-            if texts:
-                prompt_text = "\n".join(texts)
+            prompt_text = claude_user_prompt(value)
+            if prompt_text is not None:
                 clean_text, redaction_types, truncated = _clean_text(
                     prompt_text, session.limits.max_text_field_bytes
                 )
@@ -638,7 +644,9 @@ def parse_claude_history(
                     truncated=truncated,
                     tool_response=_flagged_value(clean_result, flags),
                 )
-            if not texts and not _content_blocks(content, "tool_result"):
+            if prompt_text is None and value.get("isMeta") is not True and not _content_blocks(
+                content, "tool_result",
+            ):
                 builder.add(
                     line=line,
                     value=value,

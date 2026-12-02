@@ -192,7 +192,7 @@ def test_corrupt_record_schema_rejection_and_content_corruption(tmp_path: Path) 
 
 def test_invalid_parse_retains_explicitly_stale_last_good_structure(tmp_path: Path) -> None:
     root = _project(tmp_path, "def value() -> int:\n    return 1\n")
-    with ReplayStore(tmp_path / "store") as store:
+    with ReplayStore(tmp_path / "store", index_python=True) as store:
         session = store.create_session(root, codex_version="codex-cli test")
         (root / "value.py").write_text("def value(:\n", encoding="utf-8")
         envelope = _envelope(

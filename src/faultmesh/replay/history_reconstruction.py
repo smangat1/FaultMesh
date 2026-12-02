@@ -58,11 +58,11 @@ class ReconstructionResult:
     changed_files_by_sequence: dict[int, tuple[ChangedFileView, ...]]
 
 
-def _safe_path(value: object) -> str | None:
+def _safe_path(value: object, *, git_prefixes: bool = True) -> str | None:
     if not isinstance(value, str):
         return None
     normalized = value.strip().replace("\\", "/")
-    if normalized.startswith(("a/", "b/")):
+    if git_prefixes and normalized.startswith(("a/", "b/")):
         normalized = normalized[2:]
     candidate = PurePosixPath(normalized)
     if not normalized or candidate.is_absolute() or ".." in candidate.parts:
@@ -139,7 +139,7 @@ def _replacement_sections(body: str) -> tuple[_Replacement, ...]:
     return tuple(replacements)
 
 
-def parse_recorded_patch(patch: str) -> list[_PatchOperation]:
+def parse_recorded_patch(patch: str, *, git_prefixes: bool = True) -> list[_PatchOperation]:
     """Parse supported history patch envelopes without executing any recorded content."""
     json_operations = _json_operations(patch)
     if json_operations:
@@ -150,14 +150,14 @@ def parse_recorded_patch(patch: str) -> list[_PatchOperation]:
         kind = match.group(1).strip().lower()
         if kind == "move to":
             continue
-        path = _safe_path(match.group(2))
+        path = _safe_path(match.group(2), git_prefixes=git_prefixes)
         if path is None:
             continue
         end = matches[index + 1].start() if index + 1 < len(matches) else len(patch)
         body = patch[match.end() : end].lstrip("\n")
         move_to: str | None = None
         if index + 1 < len(matches) and matches[index + 1].group(1).strip().lower() == "move to":
-            move_to = _safe_path(matches[index + 1].group(2))
+            move_to = _safe_path(matches[index + 1].group(2), git_prefixes=git_prefixes)
         output.append(
             _PatchOperation(
                 kind=kind,
@@ -270,6 +270,7 @@ def _view(
         before_sha256=_digest(before_text) if reconstructed else None,
         after_sha256=_digest(after_text) if reconstructed else None,
         unified_diff=operation.patch or None,
+        renamed_from=operation.path if path == operation.move_to else None,
         derived_from="recorded_patch",
         file_state=(
             "reconstructed_from_current_checkout_unverified" if reconstructed else "unknown"

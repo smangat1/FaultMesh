@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "main": "electron/main.cjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "bin": {
     "faultmesh-ui": "./bin/faultmesh-ui"
   },
@@ -11,7 +14,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "desktop": "tsc && vite build && electron electron/main.cjs",
+    "desktop": "npm run build && electron electron/main.cjs",
     "start": "npm run desktop",
     "test": "vitest run && node --test electron/*.test.cjs",
     "test:electron": "node --test electron/*.test.cjs"
@@ -19,6 +22,7 @@
   "dependencies": {
     "cytoscape": "^3.30.4",
     "lucide-react": "^0.475.0",
+    "monaco-editor": "0.55.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

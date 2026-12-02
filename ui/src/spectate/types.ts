@@ -5,6 +5,24 @@ import type {
   V3SymbolNode,
   V3UnresolvedReference,
 } from '../import';
+import type { ChangedFileView, ReplayRecord } from '../replay/types';
+import type { CodeSelectionRequest, CodeSelectionResponse, FileEvidence } from '../replay/reviewEvidence';
+
+export type LivePromptAnchor = {
+  id: string; sequence: number; thread: string | null; turn: string | null;
+  text: string; time: string | null;
+  ended?: { sequence: number; status: 'turn_completed' | 'turn_interrupted'; time: string | null } | null;
+};
+export type LiveReviewPage = {
+  type: 'page'; recording: string; after: number; records: ReplayRecord[];
+  changes: Record<number, ChangedFileView[]>; prompts?: LivePromptAnchor[];
+};
+export type LiveReviewEvent = (
+  | { type: 'reset'; recording: string }
+  | { type: 'status'; recording: string; state: 'disconnected' | 'complete' }
+  | LiveReviewPage) & { saved?: boolean };
+
+export type SavedReview = { id: string; project: string; createdAt: string };
 
 export interface ProjectChoice {
   handle: string;
@@ -21,7 +39,7 @@ export interface SpectateFileSnapshot {
   path: string;
   content_sha256: string;
   line_count: number;
-  parse_ok: boolean;
+  parse_ok: boolean | null;
   parse_error: string | null;
 }
 
@@ -55,6 +73,10 @@ export interface SpectateEvent {
     | 'root_missing'
     | 'session_ended';
   root_display_name?: string;
+  replay_session_id?: string | null;
+  replay_record_id?: string | null;
+  event_id?: string | null;
+  observed_at?: string | null;
   files?: SpectateFileSnapshot[];
   structure?: SpectateStructurePayload;
   path?: string;
@@ -67,7 +89,7 @@ export interface SpectateEvent {
   affected_file_ids?: string[];
   affected_symbol_ids?: string[];
   changed_node_ids?: string[];
-  parse_ok?: boolean;
+  parse_ok?: boolean | null;
   parse_error?: string | null;
   file?: V3FileNode | null;
   symbols?: V3SymbolNode[];
@@ -104,7 +126,7 @@ export interface HistorySession {
   project_display_name: string;
   started_at: string;
   ended_at: string;
-  prompt_count: number;
+  prompt_count: number | null;
   first_prompt_preview: string | null;
   format_version?: string | null;
   parse_status: 'ok' | 'partial' | 'unsupported';
@@ -257,6 +279,12 @@ export type NarrationEvent =
   | { scope: 'narration'; event: 'done'; export: unknown };
 
 export interface SpectateBridge {
+  nativeTitlebar?: boolean;
+  onLiveReview?(callback: (event: LiveReviewEvent) => void): () => void;
+  readLiveFile?(recording: string, sequence: number, file: string, saved?: boolean): Promise<FileEvidence>;
+  readEarlierActivity?(recording: string, before: number, limit: number, saved?: boolean): Promise<LiveReviewPage>;
+  listSavedReviews?(): Promise<SavedReview[]>;
+  openSavedReview?(id: string): Promise<void>;
   chooseProjectFolder(): Promise<ProjectChoice | null>;
   startWatch(): Promise<{ watching: boolean; displayName: string }>;
   stopWatch(): Promise<{ watching: false }>;
@@ -293,6 +321,7 @@ export interface SpectateBridge {
     tool: string,
     sequence: number,
   ): Promise<{ step: unknown } | { superseded: true }>;
+  explainCode?(request: CodeSelectionRequest): Promise<CodeSelectionResponse>;
   summarizeSelection?(
     sessionId: string,
     tool: string,

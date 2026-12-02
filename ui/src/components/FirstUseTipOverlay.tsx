@@ -32,7 +32,7 @@ export const SCREEN_DEFAULT_STEPS: Record<ScreenId, TipStep[]> = {
     {
       targetTestId: 'startup-open-recording-btn',
       title: 'Recordings & Live Spectate',
-      description: 'Open recorded JSON exports directly, or select a Python project to watch live.',
+      description: 'Open recorded JSON exports directly, or select a project to watch live.',
     },
     {
       targetTestId: 'watch-project-prompt',

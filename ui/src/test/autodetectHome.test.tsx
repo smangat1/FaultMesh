@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { HistoryListPayload, SpectateBridge } from '../spectate/types';
@@ -101,8 +101,7 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     expect(codexWidget.textContent).toContain('Codex');
     expect(claudeWidget.textContent).toContain('Claude Code');
 
-    // Claude Code widget has synthetic contract badge
-    expect(claudeWidget.textContent).toContain('Synthetic contract only');
+    expect(claudeWidget.textContent).not.toContain('Synthetic contract only');
 
     // Source files counts honestly labeled
     expect(codexWidget.textContent).toContain('14 source files');
@@ -194,6 +193,21 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     const sessionRow2 = screen.getByTestId('session-row-codex-sess-2');
     expect(sessionRow2.textContent).toContain('1 prompt');
     expect(sessionRow2.textContent).not.toContain('1 step');
+  });
+
+  it('shows an unavailable count for unsupported history', async () => {
+    const sessions = SYNTHETIC_HISTORY_PAYLOAD.sessions.map((session) => session.session_id === 'codex-sess-1'
+      ? { ...session, parse_status: 'unsupported' as const, prompt_count: null }
+      : session);
+    const harness = installHistoryBridge({ sessions });
+    harness.listPrompts.mockResolvedValueOnce({ prompts: [] });
+    render(<App />);
+    await openTool('codex');
+    const row = await screen.findByTestId('session-row-codex-sess-1');
+    expect(row.textContent).toContain('Prompts unavailable');
+    fireEvent.click(row);
+    await screen.findByText('Prompt history is unavailable for this recording.');
+    expect(row.textContent).toContain('Prompts unavailable');
   });
 
   it('preserves redaction markers visibly verbatim', async () => {
@@ -334,13 +348,18 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     expect(screen.queryByTestId('folder-sessions-codex:group-auth')).toBeNull();
   });
 
-  it('groups sessions into local date folders and lazily loads prompts on expansion', async () => {
-    const harness = installHistoryBridge();
+  it('orders flat session rows by latest activity and lazily loads prompts on expansion', async () => {
+    const sessions = SYNTHETIC_HISTORY_PAYLOAD.sessions.map((session) => session.session_id === 'codex-sess-2'
+      ? { ...session, ended_at: '2026-10-30T09:00:00Z' }
+      : session);
+    const harness = installHistoryBridge({ sessions });
     render(<App />);
 
     await openTool('codex');
     expect(harness.listPrompts).not.toHaveBeenCalled();
-    expect(screen.getAllByTestId(/date-folder-codex:group-auth-/).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId(/date-folder-codex:group-auth-/)).toBeNull();
+    const project = screen.getByTestId('folder-sessions-codex:group-auth');
+    expect(project.querySelector('[data-testid^="session-row-"]')?.getAttribute('data-testid')).toBe('session-row-codex-sess-2');
 
     fireEvent.click(screen.getByTestId('session-row-codex-sess-1'));
     await waitFor(() => {
@@ -356,8 +375,11 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     expect(harness.listPrompts).toHaveBeenCalledTimes(1);
   });
 
-  it('deduplicates the grouped prompt index and derives the visible count from it', async () => {
-    const harness = installHistoryBridge();
+  it('keeps the session count stable when duplicate prompt fragments load', async () => {
+    const sessions = SYNTHETIC_HISTORY_PAYLOAD.sessions.map((entry) => entry.session_id === 'codex-sess-1'
+      ? { ...entry, prompt_count: 1 }
+      : entry);
+    const harness = installHistoryBridge({ sessions });
     const session = harness.payload.sessions.find((item) => item.session_id === 'codex-sess-1')!;
     harness.listPrompts.mockResolvedValueOnce({
       schema_version: 'history-prompt-index-1.1',
@@ -394,7 +416,7 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     render(<App />);
 
     await openTool('codex');
-    expect(screen.getByTestId('session-row-codex-sess-1').textContent).toContain('3 prompts');
+    expect(screen.getByTestId('session-row-codex-sess-1').textContent).toContain('1 prompt');
     fireEvent.click(screen.getByTestId('session-row-codex-sess-1'));
 
     await waitFor(() => {
@@ -427,15 +449,15 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     });
 
     // Header back button returns to autodetect home with cached state
-    const backBtn = screen.getByRole('button', { name: /projects/i });
+    const backBtn = screen.getByRole('button', { name: 'Back to session' });
     fireEvent.click(backBtn);
 
     await waitFor(() => {
-      expect(screen.getByTestId('session-row-codex-sess-1')).toBeDefined();
+      expect(screen.getByTestId('prompt-row-codex-sess-1-0')).toBeDefined();
     });
   });
 
-  it('shows imported-session tips before the project-link prompt when opening from a home widget', async () => {
+  it('opens an imported prompt review without onboarding or project-link overlays', async () => {
     window.localStorage.setItem(
       'faultmesh:first_use_tips:seen',
       JSON.stringify({ home: true, entrance: true, replay: true })
@@ -448,14 +470,11 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
     await openFirstPrompt('codex-sess-1');
 
     await waitFor(() => {
-      expect(screen.getByTestId('replay-workspace')).toBeDefined();
-      expect(screen.getByTestId('first-use-tip-overlay').getAttribute('data-screen')).toBe(
-        'replayHistory'
-      );
+      expect(screen.getByTestId('code-review')).toBeDefined();
+      expect(screen.queryByTestId('first-use-tip-overlay')).toBeNull();
       expect(screen.queryByTestId('watch-project-prompt')).toBeNull();
+      expect(screen.queryByTestId('replay-toggle-minimap')).toBeNull();
     });
-    fireEvent.click(screen.getByTestId('tip-skip-btn'));
-    expect(screen.getByTestId('watch-project-prompt')).toBeDefined();
   });
 
   it('shows inline error on import failure without crashing or dropping prior workspace', async () => {
@@ -684,7 +703,9 @@ describe('Phase 1: Autodetect Home Screen & Tool Widgets', () => {
       expect(title?.textContent).toBe('Archived catalog thread without rollout file');
 
       // Row is selectable/clickable
-      await openFirstPrompt('codex-sess-missing-rollout');
+      fireEvent.click(missingRow);
+      const prompts = within(screen.getByTestId('session-prompts-codex-sess-missing-rollout'));
+      fireEvent.click(await prompts.findByRole('button', { name: 'Open recording' }));
       await waitFor(() => {
         expect(harness.importSession).toHaveBeenCalledWith('codex-sess-missing-rollout', 'codex');
       });

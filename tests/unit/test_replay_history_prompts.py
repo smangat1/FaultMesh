@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import pytest
 from typer.testing import CliRunner
 
 from faultmesh.cli.app import app
+from faultmesh.replay.history_context import prompt_title_line
+from faultmesh.replay.history_discovery import discover_history
 from faultmesh.replay.history_import import import_history_session
 from faultmesh.replay.history_prompts import (
     HistoryPromptIndex,
@@ -15,6 +18,17 @@ from faultmesh.replay.history_prompts import (
 )
 
 FIXTURE_ROOT = Path(__file__).parents[1] / "fixtures" / "replay"
+
+
+def test_prompt_titles_skip_attachment_metadata() -> None:
+    wrapped = (
+        '# Files pasted by the user:\n"/Users/example/attached.txt"\n'
+        'Pasted text contains the user\'s request.\n\n## My request:\nFix prompt navigation.'
+    )
+    assert prompt_title_line(wrapped) == "Fix prompt navigation."
+    assert prompt_title_line("# Files mentioned by the user:\n[Image #1]") == "User prompt"
+    linked = "- [spec](/Users/example/spec.txt)\nRead the spec."
+    assert prompt_title_line(linked) == "Read the spec."
 
 
 def _roots(tmp_path: Path) -> tuple[Path, Path]:
@@ -129,3 +143,28 @@ def test_prompt_listing_keeps_mixed_prompt_and_turn_ids_in_one_text_bearing_grou
     assert index.prompts[0].first_line == (
         "Explain the recorded command without changing code."
     )
+
+
+def test_paginated_session_count_matches_distinct_prompts_in_same_turn(tmp_path: Path) -> None:
+    codex_root, claude_root = _roots(tmp_path)
+    lines = (FIXTURE_ROOT / "codex_history" / "live_paginated.jsonl").read_text().splitlines()
+    original = json.loads(lines[5])
+    mirror = json.loads(lines[4])
+    mirror["payload"]["id"] = original["payload"]["item"]["id"]
+    lines[4] = json.dumps(mirror)
+    followup = json.loads(lines[5])
+    followup["payload"]["item"]["id"] = "second-genuine-prompt"
+    lines[6:6] = [json.dumps(followup), json.dumps(original)]
+    (codex_root / "paginated.jsonl").write_text("\n".join(lines) + "\n")
+    session_id = original["payload"]["thread_id"]
+    discovered = discover_history(codex_root=codex_root, claude_root=claude_root)
+    session = next(item for item in discovered.sessions if item.session_id == session_id)
+    index = list_history_prompts(
+        session_id, tool="codex", store_root=tmp_path / "store",
+        codex_root=codex_root, claude_root=claude_root,
+    )
+    prompts = [prompt for prompt in index.prompts if prompt.first_line]
+    assert session.prompt_count == len(prompts) == 2
+    assert [prompt.first_line for prompt in prompts] == ["Update both examples."] * 2
+    assert [prompt.prompt_id for prompt in prompts] == ["prompt-first", "second-genuine-prompt"]
+    assert prompts[0].end_sequence < prompts[1].start_sequence

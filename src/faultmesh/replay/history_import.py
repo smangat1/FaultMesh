@@ -11,6 +11,7 @@ from faultmesh.replay.claude_history import parse_claude_history
 from faultmesh.replay.codex_history import parse_codex_history
 from faultmesh.replay.history_discovery import (
     DEFAULT_MAX_SOURCE_BYTES,
+    HistorySessionIndex,
     HistoryState,
     HistoryTool,
     _read_catalog,
@@ -173,25 +174,30 @@ def import_history_session(
     catalog_path: Path | None = None,
     project_root: Path | None = None,
     reconstruct_file_state: bool = True,
+    indexed_session: HistorySessionIndex | None = None,
 ) -> ReplayExport:
     """Parse and validate one selected session; listing alone never calls this function."""
-    discovered = discover_history(
-        codex_root=codex_root,
-        claude_root=claude_root,
-        max_source_bytes=max_source_bytes,
-        zstd_executable=zstd_executable,
-        allow_zstd_lookup=allow_zstd_lookup,
-        thread_history_path=thread_history_path,
-        catalog_path=catalog_path,
-    )
-    indexed = next(
-        (
-            session
-            for session in discovered.sessions
-            if session.session_id == session_id and (tool is None or session.tool == tool)
-        ),
-        None,
-    )
+    indexed = indexed_session
+    if indexed is None:
+        discovered = discover_history(
+            codex_root=codex_root,
+            claude_root=claude_root,
+            max_source_bytes=max_source_bytes,
+            zstd_executable=zstd_executable,
+            allow_zstd_lookup=allow_zstd_lookup,
+            thread_history_path=thread_history_path,
+            catalog_path=catalog_path,
+        )
+        indexed = next(
+            (
+                session
+                for session in discovered.sessions
+                if session.session_id == session_id and (tool is None or session.tool == tool)
+            ),
+            None,
+        )
+    elif indexed.session_id != session_id or (tool is not None and indexed.tool != tool):
+        raise ValueError("history index does not match the selected session")
     projection_only = (
         indexed is not None
         and indexed.tool == "codex"

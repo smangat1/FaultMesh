@@ -220,7 +220,7 @@ describe('First-Use Tips System', () => {
   });
 
   describe('Integration Across Screens', () => {
-    it('AutodetectHomeScreen shows tips on first visit, skips on skip click, and replays via "?" button', () => {
+    it('AutodetectHomeScreen opens the optional guide only when requested', () => {
       // Unseen state
       expect(isScreenTipSeen('home')).toBe(false);
 
@@ -233,9 +233,9 @@ describe('First-Use Tips System', () => {
         />
       );
 
-      // First visit renders tips
+      expect(screen.queryByTestId('first-use-tip-overlay')).toBeNull();
+      fireEvent.click(screen.getByTestId('home-help-tips-btn'));
       expect(screen.getByTestId('first-use-tip-overlay')).toBeDefined();
-      expect(screen.getByTestId('home-help-tips-btn')).toBeDefined();
 
       // Click Skip
       fireEvent.click(screen.getByTestId('tip-skip-btn'));

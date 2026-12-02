@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import difflib
 import hashlib
-from pathlib import Path
+from collections.abc import Collection, Iterator, Mapping
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from faultmesh.replay.history_reconstruction import transcript_spans
 from faultmesh.replay.models import (
+    CapturedFile,
     ChangedFileView,
     ChangedSymbolView,
     CheckpointFileView,
@@ -36,36 +39,86 @@ VIEW_LIMITATIONS = [
 ]
 
 
-def _manifest_files(manifest: SnapshotManifest | None) -> dict[str, object]:
+def _manifest_files(manifest: SnapshotManifest | None) -> dict[str, CapturedFile]:
     return {item.path: item for item in manifest.files} if manifest is not None else {}
 
 
-def _diff_text(path: str, before: bytes | None, after: bytes | None) -> str:
-    before_text = before.decode("utf-8") if before is not None else ""
-    after_text = after.decode("utf-8") if after is not None else ""
-    return "".join(
-        difflib.unified_diff(
-            before_text.splitlines(keepends=True),
-            after_text.splitlines(keepends=True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
+def _unavailable(path: str, skipped: set[str]) -> bool:
+    return bool(
+        skipped and (
+            path in skipped
+            or any(parent.as_posix() in skipped for parent in PurePosixPath(path).parents)
         )
     )
 
 
+def unified_diff_lines(
+    before: str | None, after: str | None, before_path: str, after_path: str,
+) -> Iterator[str]:
+    lines = difflib.unified_diff(
+        (before or "").splitlines(keepends=True),
+        (after or "").splitlines(keepends=True),
+        fromfile=before_path,
+        tofile=after_path,
+    )
+    for line in lines:
+        if line.endswith("\n"):
+            yield line
+        else:
+            yield f"{line}\n"
+            if not line.endswith("\r"):
+                yield "\\ No newline at end of file\n"
+
+
+def _diff_text(path: str, before: bytes | None, after: bytes | None) -> str:
+    before_text = before.decode("utf-8") if before is not None else None
+    after_text = after.decode("utf-8") if after is not None else None
+    return "".join(unified_diff_lines(before_text, after_text, f"a/{path}", f"b/{path}"))
+
+
+def _line_counts(
+    store: ReplayStore, old: CapturedFile | None, new: CapturedFile | None,
+) -> tuple[int, int] | None:
+    if old and new and old.content_sha256 == new.content_sha256:
+        return 0, 0
+    old_lines = store.get_content(old.content_sha256).splitlines(keepends=True) if old else []
+    new_lines = store.get_content(new.content_sha256).splitlines(keepends=True) if new else []
+    if max(len(old_lines), len(new_lines)) > 1500:
+        return None
+    edits = difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
+    return (
+        sum(end - start for tag, _, _, start, end in edits if tag != "equal"),
+        sum(end - start for tag, start, end, _, _ in edits if tag != "equal"),
+    )
+
+
 def changed_files(
-    store: ReplayStore, before_id: str | None, after_id: str | None
+    store: ReplayStore, before_id: str | None, after_id: str | None,
+    *, renames: Mapping[str, str] | None = None,
+    observed_paths: Collection[str] | None = None,
+    max_diff_file_bytes: int | None = None,
+    line_counts: bool = False,
 ) -> list[ChangedFileView]:
     before = store.get_manifest(before_id) if before_id is not None else None
     after = store.get_manifest(after_id) if after_id is not None else None
     before_files = _manifest_files(before)
     after_files = _manifest_files(after)
+    before_skipped = {item.path for item in before.skipped} if before is not None else set()
+    after_skipped = {item.path for item in after.skipped} if after is not None else set()
     changes: list[ChangedFileView] = []
-    for path in sorted(before_files.keys() | after_files.keys()):
+    line_budget = 64 * 1024
+    paths = before_files.keys() | after_files.keys()
+    if observed_paths is not None:
+        paths.intersection_update(observed_paths)
+    for path in sorted(paths):
         before_item = before_files.get(path)
         after_item = after_files.get(path)
-        before_sha = getattr(before_item, "content_sha256", None)
-        after_sha = getattr(after_item, "content_sha256", None)
+        if (before_item is None and _unavailable(path, before_skipped)) or (
+            after_item is None and _unavailable(path, after_skipped)
+        ):
+            continue
+        before_sha = before_item.content_sha256 if before_item is not None else None
+        after_sha = after_item.content_sha256 if after_item is not None else None
         change: Literal["added", "modified", "deleted", "unchanged"]
         if before_item is None:
             change = "added"
@@ -77,15 +130,30 @@ def changed_files(
             change = "modified"
         if change == "unchanged":
             continue
-        before_bytes = store.get_content(before_sha) if isinstance(before_sha, str) else None
-        after_bytes = store.get_content(after_sha) if isinstance(after_sha, str) else None
+        size = sum(item.size for item in (before_item, after_item) if item is not None)
+        renamed_from = (renames or {}).get(path) if change == "added" else None
+        diff = None
+        if max_diff_file_bytes is None or size <= max_diff_file_bytes:
+            before_bytes = store.get_content(before_sha) if isinstance(before_sha, str) else None
+            after_bytes = store.get_content(after_sha) if isinstance(after_sha, str) else None
+            diff = _diff_text(path, before_bytes, after_bytes)
+        counts = None
+        if line_counts and len(changes) < 32:
+            old = before_files.get(renamed_from) if renamed_from else before_item
+            count_size = (old.size if old else 0) + (after_item.size if after_item else 0)
+            if count_size <= min(line_budget, 16 * 1024) and (old or not renamed_from):
+                line_budget -= count_size
+                counts = _line_counts(store, old, after_item)
         changes.append(
             ChangedFileView(
                 path=path,
                 change=change,
                 before_sha256=before_sha,
                 after_sha256=after_sha,
-                unified_diff=_diff_text(path, before_bytes, after_bytes),
+                unified_diff=diff,
+                renamed_from=renamed_from,
+                lines_added=counts[0] if counts else None,
+                lines_removed=counts[1] if counts else None,
             )
         )
     return changes
@@ -110,6 +178,8 @@ def changed_symbols(
     after_files = {item.path: item for item in after_manifest.files}
     output: list[ChangedSymbolView] = []
     for path in sorted(before_files.keys() | after_files.keys()):
+        if PurePosixPath(path).suffix.lower() != ".py":
+            continue
         before_item = before_files.get(path)
         after_item = after_files.get(path)
         if (
@@ -205,15 +275,26 @@ def _derived_test_observation(record: ReplayRecord) -> StructuredTestEvidence | 
     )
 
 
-def timeline(store: ReplayStore, session_id: str) -> list[TimelineEntry]:
-    records = store.list_records(session_id)
+def timeline(
+    store: ReplayStore, session_id: str, *, include_python_symbols: bool = True
+) -> list[TimelineEntry]:
+    return _timeline_entries(
+        store, session_id, store.list_records(session_id),
+        include_python_symbols=include_python_symbols,
+    )
+
+
+def _timeline_entries(
+    store: ReplayStore, session_id: str, records: list[ReplayRecord],
+    *, include_python_symbols: bool,
+) -> list[TimelineEntry]:
     explicit_tests = store.list_test_evidence(session_id)
     output: list[TimelineEntry] = []
     for record in records:
         has_comparable_boundary = (
             record.before_manifest_id is not None and record.after_manifest_id is not None
         )
-        tests = [
+        tests = [] if record.decision is not None or record.codex_session_id is not None else [
             item
             for item in explicit_tests
             if item.command_record_id == record.id
@@ -223,7 +304,7 @@ def timeline(store: ReplayStore, session_id: str) -> list[TimelineEntry]:
                 record.after_manifest_id,
             }
         ]
-        derived = _derived_test_observation(record)
+        derived = _derived_test_observation(record) if record.codex_session_id is None else None
         if derived is not None and not any(item.command_record_id == record.id for item in tests):
             tests.append(derived)
         output.append(
@@ -231,6 +312,12 @@ def timeline(store: ReplayStore, session_id: str) -> list[TimelineEntry]:
                 sequence=record.sequence,
                 record_id=record.id,
                 record_type=record.record_type,
+                provenance=record.provenance,
+                decision=record.decision,
+                codex_session_id=record.codex_session_id,
+                codex_activity=record.codex_activity,
+                source_timestamp=record.source_timestamp,
+                observed_at=record.observed_at,
                 captured_at=record.captured_at,
                 timestamp_inferred=record.timestamp_inferred,
                 completeness=record.completeness,
@@ -240,13 +327,18 @@ def timeline(store: ReplayStore, session_id: str) -> list[TimelineEntry]:
                 before_manifest_id=record.before_manifest_id,
                 after_manifest_id=record.after_manifest_id,
                 changed_files=(
-                    changed_files(store, record.before_manifest_id, record.after_manifest_id)
+                    changed_files(
+                        store, record.before_manifest_id, record.after_manifest_id,
+                        renames=record.observed_renames,
+                        observed_paths=record.observed_paths,
+                    )
                     if has_comparable_boundary
                     else []
                 ),
                 changed_symbols=(
                     changed_symbols(store, record.before_manifest_id, record.after_manifest_id)
-                    if has_comparable_boundary
+                    if include_python_symbols and has_comparable_boundary
+                    and record.provenance != "filesystem_observation"
                     else []
                 ),
                 test_evidence=tests,
@@ -267,7 +359,10 @@ def select_checkpoint(store: ReplayStore, session_id: str, sequence: int) -> Che
     files: list[CheckpointFileView] = []
     if manifest_id is not None:
         manifest = store.get_manifest(manifest_id)
+        skipped = {item.path for item in manifest.skipped}
         for item in manifest.files:
+            if _unavailable(item.path, skipped):
+                continue
             data = store.get_content(item.content_sha256)
             files.append(
                 CheckpointFileView(
@@ -279,7 +374,10 @@ def select_checkpoint(store: ReplayStore, session_id: str, sequence: int) -> Che
                     parse_error=item.parse_error,
                 )
             )
-    entry = next(item for item in timeline(store, session_id) if item.sequence == sequence)
+    entry = next(
+        item for item in timeline(store, session_id, include_python_symbols=False)
+        if item.sequence == sequence
+    )
     return CheckpointView(
         session_id=session_id,
         sequence=sequence,
@@ -293,7 +391,9 @@ def select_checkpoint(store: ReplayStore, session_id: str, sequence: int) -> Che
     )
 
 
-def export_session(store: ReplayStore, session_id: str) -> ReplayExport:
+def export_session(
+    store: ReplayStore, session_id: str, *, include_python_symbols: bool = False
+) -> ReplayExport:
     session = store.get_session(session_id)
     records = store.list_records(session_id)
     manifest_ids = sorted(
@@ -303,7 +403,9 @@ def export_session(store: ReplayStore, session_id: str) -> ReplayExport:
     content_hashes = sorted(
         {file.content_sha256 for manifest in manifests for file in manifest.files}
     )
-    entries = timeline(store, session_id)
+    entries = _timeline_entries(
+        store, session_id, records, include_python_symbols=include_python_symbols,
+    )
     tests_by_id = {item.id: item for item in store.list_test_evidence(session_id)}
     for entry in entries:
         for item in entry.test_evidence:
@@ -320,6 +422,9 @@ def export_session(store: ReplayStore, session_id: str) -> ReplayExport:
         tests=sorted(tests_by_id.values(), key=lambda item: (item.observed_at, item.id)),
         timeline=entries,
         limitations=VIEW_LIMITATIONS,
+        transcript_spans=transcript_spans(
+            tuple(record for record in records if record.codex_session_id is not None)
+        ),
     )
 
 
@@ -350,7 +455,10 @@ def select_export_checkpoint(exported: ReplayExport, sequence: int) -> Checkpoin
     files: list[CheckpointFileView] = []
     if manifest_id is not None:
         manifest = next(item for item in exported.manifests if item.id == manifest_id)
+        skipped = {item.path for item in manifest.skipped}
         for item in manifest.files:
+            if _unavailable(item.path, skipped):
+                continue
             encoded = exported.content_base64_by_sha256[item.content_sha256]
             data = base64.b64decode(encoded, validate=True)
             if hashlib.sha256(data).hexdigest() != item.content_sha256 or len(data) != item.size:

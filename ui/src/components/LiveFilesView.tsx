@@ -283,7 +283,7 @@ export const LiveFilesView: React.FC<LiveFilesViewProps> = ({
         }}
       >
         <span>
-          Files shows all Python files in this folder and their save recency. Click a file to view symbols, open its map, or review diffs.
+          Files shows observed text files in this folder and their save recency. Click a file to view symbols, open its map, or review diffs.
         </span>
       </div>
 
@@ -325,10 +325,10 @@ export const LiveFilesView: React.FC<LiveFilesViewProps> = ({
         >
           <FileCode size={24} style={{ opacity: 0.5 }} />
           <span style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc' }}>
-            No Python files found in this folder
+            No eligible text files found in this folder
           </span>
           <span style={{ maxWidth: '380px', color: 'var(--text-secondary)' }}>
-            Pick the folder that contains your .py code.
+            Choose another project folder.
           </span>
         </div>
       )}

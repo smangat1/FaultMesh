@@ -11,7 +11,7 @@ import type {
   SessionSummary,
   StepNarration,
 } from './replay/types';
-import type { HistoryRoot, HistorySession, NarrationEvent } from './spectate/types';
+import type { HistoryRoot, HistorySession, NarrationEvent, SavedReview } from './spectate/types';
 import type { RunSummary, TestItem, GraphData, PinnedSymbol } from './types';
 import { Header, type WorkspaceActiveView } from './components/Header';
 import { Sidebar } from './components/Sidebar';
@@ -29,6 +29,9 @@ import { LiveFilesView } from './components/LiveFilesView';
 import { LiveChangesView } from './components/LiveChangesView';
 import { LiveMapDrawers } from './components/LiveMapDrawers';
 import { useLiveSpectate } from './spectate/useLiveSpectate';
+import { useLiveReview } from './spectate/useLiveReview';
+import { LiveReviewWorkspace } from './components/replay/LiveReviewWorkspace';
+import { DesktopSidebar, type LiveTarget, type SessionTarget } from './components/replay/DesktopSidebar';
 import { isDemoMode } from './utils/demo';
 import { formatWatchingStatus } from './utils/nestedPaths';
 import {
@@ -43,7 +46,7 @@ import {
   type V3StructureExport,
   type V2RunEvidenceExport,
 } from './import';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, ChevronRight, FileUp, FolderOpen, PanelLeft, Square } from 'lucide-react';
 import { EMPTY_LIVE_SPECTATE_STATE, type LiveSpectateState } from './spectate/liveState';
 import type { Core } from 'cytoscape';
 import './styles/theme.css';
@@ -99,6 +102,15 @@ export const App: React.FC<AppProps> = ({
 
   const [importError, setImportError] = useState<string | null>(null);
   const [currentScreen, setCurrentScreen] = useState<'selector' | 'entrance' | 'workspace'>(initialScreen);
+  const [desktopSelection, setDesktopSelection] = useState<SessionTarget | null>(null);
+  const [desktopFocus, setDesktopFocus] = useState<{ sequence: number }>();
+  const [desktopLoading, setDesktopLoading] = useState(false);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [desktopLiveTarget, setDesktopLiveTarget] = useState<LiveTarget>({ thread: null, prompt: null });
+  const [desktopSaved, setDesktopSaved] = useState<SavedReview | null>(null);
+  const [savedTarget, setSavedTarget] = useState<LiveTarget>({ thread: null, prompt: null });
+  const [savedError, setSavedError] = useState(false);
+  const desktopRequest = useRef(0);
   const [activeView, setActiveView] = useState<WorkspaceActiveView>('map');
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -248,7 +260,9 @@ export const App: React.FC<AppProps> = ({
     try {
       const [loadedTests, loadedGraph] = await Promise.all([
         activeAdapter.getTests(runId),
-        activeAdapter.getGraph(runId),
+        activeAdapter instanceof ReplayAdapter && !isDemoActive
+          ? Promise.resolve<GraphData>({ nodes: [], edges: [], unresolvedReferences: [], parseErrors: [], files: [] })
+          : activeAdapter.getGraph(runId),
       ]);
 
       // Guard against stale async responses if user switched runs quickly
@@ -272,7 +286,7 @@ export const App: React.FC<AppProps> = ({
         setIsLoadingRunData(false);
       }
     }
-  }, [activeAdapter]);
+  }, [activeAdapter, isDemoActive]);
 
   useEffect(() => {
     if (!activeRunId) {
@@ -536,6 +550,13 @@ export const App: React.FC<AppProps> = ({
       focusSequence?: number,
     ): Promise<ReplayAdapter> => {
       const replayAdapter = replayAdapterFromImport(result, focusSequence);
+      if (!isDemoActive) {
+        const sequence = replayAdapter.getCurrentSequence();
+        const prompt = replayAdapter.getPromptGroups().find((group) => group.startSequence === sequence);
+        if (prompt?.fileChangingSequences[0] !== undefined) {
+          replayAdapter.setCurrentSequence(prompt.fileChangingSequences[0]);
+        }
+      }
       activeAdapterRef.current = replayAdapter;
       liveAdapterRef.current = null;
       setLiveChangedNodeIds([]);
@@ -555,7 +576,7 @@ export const App: React.FC<AppProps> = ({
       setActiveView('replay');
       return replayAdapter;
     },
-    []
+    [isDemoActive]
   );
 
   const handleOpenRecordingDialog = async () => {
@@ -565,6 +586,10 @@ export const App: React.FC<AppProps> = ({
       if (bridge?.openRecording) {
         const result = await bridge.openRecording();
         if (!result) return;
+        desktopRequest.current += 1;
+        setDesktopSelection(null);
+        setDesktopFocus(undefined);
+        setDesktopLoading(false);
         setImportedHistorySessionId(null);
         setImportedHistorySource('history');
         await loadValidatedRecording(result);
@@ -582,6 +607,7 @@ export const App: React.FC<AppProps> = ({
       tool: string,
       focusSequence?: number,
       source: 'history' | 'replay_store' = 'history',
+      request?: number,
     ) => {
       setSelectedHistoryTool(tool);
       onDemandModelReadyRef.current = false;
@@ -593,7 +619,9 @@ export const App: React.FC<AppProps> = ({
       const result = source === 'history'
         ? await bridge.importSession(sessionId, tool)
         : await bridge.importSession(sessionId, tool, source);
+      if (request !== undefined && desktopRequest.current !== request) return;
       await loadValidatedRecording(result, focusSequence);
+      if (request !== undefined && desktopRequest.current !== request) return;
       importedHistorySessionIdRef.current = sessionId;
       selectedHistoryToolRef.current = tool;
       setImportedHistorySessionId(sessionId);
@@ -601,6 +629,7 @@ export const App: React.FC<AppProps> = ({
       setHistoryPromptRefreshRevision(0);
       setNarrationError(null);
       setNarrationProgress(null);
+      setModelSetupOpen(false);
       setPlainMode(false);
       if (source === 'replay_store') {
         setPlainMode(true);
@@ -612,8 +641,13 @@ export const App: React.FC<AppProps> = ({
       }
       try {
         const status = await bridge.modelStatus();
+        if (request !== undefined && desktopRequest.current !== request) return;
         onDemandModelReadyRef.current = status.ready;
         setOnDemandModelReady(status.ready);
+        if (request !== undefined) {
+          setPlainMode(true);
+          return;
+        }
         if (status.ready && bridge.startNarration) {
           try {
             await bridge.startNarration(sessionId, tool);
@@ -629,12 +663,12 @@ export const App: React.FC<AppProps> = ({
           return;
         }
         setModelSetupMessage(status.message || 'Choose a local model to upgrade the template narration.');
-        setModelSetupOpen(true);
+        setPlainMode(true);
       } catch {
         onDemandModelReadyRef.current = false;
         setOnDemandModelReady(false);
         setModelSetupMessage('Local narration setup could not be checked. Template mode is still available.');
-        setModelSetupOpen(true);
+        setPlainMode(true);
       }
     },
     [loadValidatedRecording]
@@ -649,6 +683,7 @@ export const App: React.FC<AppProps> = ({
       && currentScreen === 'workspace'
       && activeView === 'replay'
       && bridge?.listPrompts
+      && !bridge.onLiveReview
       && bridge.importSession
     );
     if (!enabled || !bridge?.listPrompts || !bridge.importSession) {
@@ -964,6 +999,7 @@ export const App: React.FC<AppProps> = ({
   }, []);
 
   const handleLiveStateChange = useCallback((state: LiveSpectateState) => {
+    if (window.faultmeshSpectate?.onLiveReview) return;
     if (!state.initialized || !state.sessionId) return;
     setLiveSpectateState(state);
 
@@ -1040,6 +1076,68 @@ export const App: React.FC<AppProps> = ({
   }, []);
 
   const spectate = useLiveSpectate({ onLiveStateChange: handleLiveStateChange });
+  const liveReview = useLiveReview(spectate.bridge);
+  const savedReview = useLiveReview(spectate.bridge, true);
+  const openSaved = async (recording: SavedReview, target: LiveTarget) => {
+    const request = ++desktopRequest.current;
+    setDesktopSaved(recording);
+    setSavedTarget(target);
+    setSavedError(false);
+    setCurrentScreen('entrance');
+    if (savedReview.state.recording === recording.id) return;
+    try {
+      await spectate.bridge?.openSavedReview?.(recording.id);
+    } catch {
+      if (request === desktopRequest.current) setSavedError(true);
+    }
+  };
+  const startLiveProject = async () => {
+    const project = await spectate.startWatching();
+    if (project && spectate.bridge?.onLiveReview) {
+      desktopRequest.current += 1;
+      setDesktopLoading(false);
+      setDesktopSaved(null);
+      setDesktopLiveTarget({ thread: null, prompt: null });
+      setCurrentScreen('entrance');
+    }
+    return project;
+  };
+  const desktop = !isDemoActive && Boolean(spectate.bridge?.onLiveReview
+    && spectate.bridge?.listHistory && spectate.bridge?.listPrompts);
+  const selectDesktopSession = (target: SessionTarget) => {
+    if (currentScreen === 'workspace' && desktopSelection?.id === target.id
+      && desktopSelection.tool === target.tool && desktopSelection.source === target.source) return;
+    desktopRequest.current += 1;
+    setDesktopLoading(false);
+    setDesktopSelection(target);
+    setDesktopFocus(undefined);
+    setImportError(null);
+    setCurrentScreen('selector');
+  };
+  const openDesktopPrompt = async (target: SessionTarget, sequence?: number) => {
+    const request = ++desktopRequest.current;
+    const sameSession = importedHistorySessionIdRef.current === target.id
+      && selectedHistoryToolRef.current === target.tool && importedHistorySource === target.source
+      && activeAdapterRef.current instanceof ReplayAdapter;
+    setDesktopSelection(target);
+    setDesktopFocus(sequence === undefined ? undefined : { sequence });
+    setImportError(null);
+    if (sameSession) {
+      setDesktopLoading(false);
+      setCurrentScreen('workspace');
+      setActiveView('replay');
+      return;
+    }
+    setDesktopLoading(true);
+    setCurrentScreen('selector');
+    try {
+      await handleImportSession(target.id, target.tool, sequence, target.source, request);
+    } catch (err) {
+      if (request === desktopRequest.current) setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === desktopRequest.current) setDesktopLoading(false);
+    }
+  };
 
   const handleDrawerSelectFile = useCallback((file: string) => {
     setSelectedFile(file);
@@ -1191,8 +1289,12 @@ export const App: React.FC<AppProps> = ({
     };
   }, [isAgentActive, isAgentPlaying, agentStepIndex, agentSpeed, applyAgentStep]);
 
+  const primaryReplay = activeView === 'replay' && activeAdapter instanceof ReplayAdapter && !isDemoActive;
+
   return (
     <div
+      className={desktop ? 'desktop-app' : undefined}
+      data-native-titlebar={spectate.bridge?.nativeTitlebar ? 'macos' : undefined}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -1254,6 +1356,60 @@ export const App: React.FC<AppProps> = ({
         </div>
       )}
 
+      {desktop && <header className="desktop-chrome">
+        <div className="desktop-brand">
+          <button type="button" className="desktop-icon" aria-label="Toggle project sidebar"
+            aria-pressed={desktopSidebarOpen} title="Toggle project sidebar"
+            onClick={() => setDesktopSidebarOpen((open) => !open)}><PanelLeft size={16} /></button>
+          <strong>FaultMesh</strong>
+        </div>
+        <div className="desktop-breadcrumb" aria-label="Review location">
+          {currentScreen === 'entrance' ? <>
+            <span>{desktopSaved?.project ?? spectate.project?.displayName ?? 'Project'}</span><ChevronRight size={13} />
+            <span>{!desktopSaved && spectate.watching ? 'Live review' : 'Recorded activity'}</span>
+          </> : desktopSelection ? <>
+            <span>{desktopSelection.project}</span><ChevronRight size={13} />
+            <span title={desktopSelection.title}>{desktopSelection.title}</span>
+          </> : <span>{currentScreen === 'workspace' ? 'Opened recording' : 'Session library'}</span>}
+        </div>
+        <div className="desktop-chrome-actions">
+          {spectate.watching && <button type="button" className="desktop-action"
+            onClick={() => void spectate.stopWatching()}><Square size={13} />Stop watching</button>}
+          <button type="button" className="desktop-action desktop-action-primary"
+            data-testid="startup-select-project-btn" disabled={spectate.busy}
+            onClick={() => void startLiveProject()}><FolderOpen size={15} />Watch project</button>
+          <button type="button" className="desktop-icon" aria-label="Open recording"
+            title="Open recording" onClick={() => void handleOpenRecordingDialog()}><FileUp size={16} /></button>
+        </div>
+      </header>}
+      <div className={desktop ? 'desktop-layout' : undefined}
+        style={desktop ? undefined : { display: 'contents' }}>
+        {desktop && desktopSidebarOpen && spectate.bridge && <DesktopSidebar
+          bridge={spectate.bridge}
+          selected={desktopSelection}
+          activePrompt={desktopFocus?.sequence ?? null}
+          onSession={selectDesktopSession}
+          onPrompt={(target, sequence) => void openDesktopPrompt(target, sequence)}
+          live={liveReview.state}
+          liveProject={spectate.project?.displayName ?? 'Watched project'}
+          watching={spectate.watching}
+          liveOpen={currentScreen === 'entrance' && !desktopSaved}
+          liveTarget={desktopLiveTarget}
+          savedView={currentScreen === 'entrance' && desktopSaved ? {
+            id: desktopSaved.id, target: savedTarget,
+            prompts: savedReview.state.recording === desktopSaved.id ? savedReview.state.prompts : [],
+          } : null}
+          onSaved={(recording, target) => void openSaved(recording, target)}
+          onLive={(target) => {
+            desktopRequest.current += 1;
+            setDesktopLoading(false);
+            setDesktopSaved(null);
+            setDesktopLiveTarget(target);
+            setCurrentScreen('entrance');
+          }}
+        />}
+        <div className={desktop ? 'desktop-workspace' : undefined}
+          style={desktop ? undefined : { display: 'contents' }}>
       {currentScreen === 'selector' ? (
         isDemoActive ? (
           <ProjectSelectorScreen
@@ -1288,9 +1444,19 @@ export const App: React.FC<AppProps> = ({
             }
             onOpenFiles={handleImportFiles}
           />
+        ) : desktop ? (
+          <section className="desktop-empty" aria-label="Review workspace">
+            <div>
+              <h1>{desktopLoading ? 'Opening recording…' : desktopSelection?.title ?? 'Session review'}</h1>
+              <p>{desktopLoading ? 'Loading recorded code and activity.'
+                : desktopSelection ? 'Select a user prompt in the sidebar to review its code and activity.'
+                  : 'Choose a recorded session in the sidebar, or watch a project to review live activity.'}</p>
+              {spectate.statusNote && <p role="status">{spectate.statusNote}</p>}
+            </div>
+          </section>
         ) : (
           <StartupScreen
-            onSelectProject={spectate.startWatching}
+            onSelectProject={startLiveProject}
             onOpenRecording={handleOpenRecordingDialog}
             onImportSession={handleImportSession}
             isBusy={spectate.busy}
@@ -1305,9 +1471,30 @@ export const App: React.FC<AppProps> = ({
             onToggleFolderExpanded={handleToggleFolderExpanded}
             selectedTool={selectedHistoryTool}
             onSelectTool={setSelectedHistoryTool}
-            showWatchProjectPrompt={true}
+            restoredSessionId={importedHistorySessionId}
           />
         )
+      ) : currentScreen === 'entrance' && desktopSaved && savedReview.state.recording !== desktopSaved.id ? (
+        <section className="desktop-empty"><p role="status">
+          {savedError ? 'This recording could not be opened.' : 'Opening saved recording…'}
+        </p></section>
+      ) : currentScreen === 'entrance' && spectate.bridge?.onLiveReview ? (
+        <LiveReviewWorkspace
+          key={desktopSaved
+            ? `saved:${desktopSaved.id}:${savedReview.state.generation}:${savedTarget.thread}:${savedTarget.prompt}:${savedTarget.projectActivity}`
+            : `live:${liveReview.state.generation}:${desktopLiveTarget.thread}:${desktopLiveTarget.prompt}:${desktopLiveTarget.projectActivity}`}
+          project={desktopSaved?.project ?? spectate.project?.displayName ?? 'Watched project'}
+          bridge={spectate.bridge}
+          watching={!desktopSaved && spectate.watching}
+          statusNote={desktopSaved ? null : spectate.statusNote}
+          state={desktopSaved ? savedReview.state : liveReview.state}
+          saved={Boolean(desktopSaved)}
+          onReturnLive={!desktopSaved && desktopLiveTarget.prompt !== null
+            ? () => setDesktopLiveTarget({ thread: desktopLiveTarget.thread, prompt: null })
+            : undefined}
+          onBack={() => setCurrentScreen('selector')}
+          desktopTarget={desktop ? desktopSaved ? savedTarget : desktopLiveTarget : undefined}
+        />
       ) : currentScreen === 'entrance' ? (
         <LiveEntranceScreen
           projectName={activeRun?.project || liveSpectateState.projectName || 'Watched Project'}
@@ -1325,7 +1512,7 @@ export const App: React.FC<AppProps> = ({
         />
       ) : (
         <>
-          <Header
+          {!primaryReplay && <Header
             runs={runs}
             activeRun={activeRun}
             onSelectRun={handleSelectRun}
@@ -1338,7 +1525,7 @@ export const App: React.FC<AppProps> = ({
             diagnosticsCount={diagnosticsCount}
             onOpenFiles={handleImportFiles}
             liveWatchingStatus={activeRun?.isLive ? formatWatchingStatus(liveSpectateState.files) : undefined}
-          />
+          />}
 
           <main
             style={{
@@ -1412,8 +1599,15 @@ export const App: React.FC<AppProps> = ({
             ) : activeView === 'replay' ? (
               activeAdapter instanceof ReplayAdapter ? (
                 <ReplayWorkspace
+                  key={desktop ? importedHistorySessionId ?? activeAdapter.getSession().id : undefined}
                   adapter={activeAdapter}
+                  desktopNavigation={desktop}
+                  desktopFocus={desktop ? desktopFocus : undefined}
                   graphData={graphData}
+                  onBackToSession={!isDemoActive ? () => setCurrentScreen('selector') : undefined}
+                  onSetUpExplanation={importedHistorySource === 'history' && spectate.bridge?.modelStatus
+                    ? () => void checkModelAndStartNarration()
+                    : undefined}
                   importedSessionId={importedHistorySessionId}
                   importedSessionTool={selectedHistoryTool}
                   importedSessionSource={importedHistorySource}
@@ -1458,8 +1652,16 @@ export const App: React.FC<AppProps> = ({
                     setNarrationProgress(null);
                   }}
                   onRerunNarration={() => { void startNarrationForImportedSession(true); }}
-                  onExplainStep={explainImportedStep}
-                  onSummarizeSelection={summarizeImportedSelection}
+                  onExplainStep={importedHistorySource === 'history' && spectate.bridge?.explainStep ? explainImportedStep : undefined}
+                  onExplainCode={spectate.bridge?.explainCode && importedHistorySessionId
+                    && (selectedHistoryTool === 'codex' || selectedHistoryTool === 'claude_code')
+                    ? (range, prompt_sequence) => spectate.bridge!.explainCode!({
+                      ...range, recording: importedHistorySessionId, prompt_sequence,
+                      ...(importedHistorySource === 'history'
+                        ? { source: 'history', tool: selectedHistoryTool }
+                        : { source: 'store' }),
+                    }) : undefined}
+                  onSummarizeSelection={importedHistorySource === 'history' && spectate.bridge?.summarizeSelection ? summarizeImportedSelection : undefined}
                 />
               ) : (
                 <ReplayComparisonView
@@ -1639,8 +1841,10 @@ export const App: React.FC<AppProps> = ({
           </main>
         </>
       )}
-      {(currentScreen === 'workspace' || currentScreen === 'entrance') && (
-        <SpectateHook controller={spectate} hideBanner={Boolean(activeRun?.isLive)} />
+      </div>
+      </div>
+      {!desktop && (currentScreen === 'workspace' || currentScreen === 'entrance') && (!primaryReplay || spectate.watching) && (
+        <SpectateHook controller={spectate} hideBanner={primaryReplay || Boolean(activeRun?.isLive)} />
       )}
     </div>
   );

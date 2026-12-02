@@ -7,17 +7,13 @@
  * Safely decodes base64 encoded bytes to UTF-8 text in memory.
  * Does not write to disk or access filesystem.
  */
-export function decodeBase64ToUtf8(b64: string): string {
-  if (!b64) return '';
+export function decodeBase64ToUtf8(b64: string): string | null {
   try {
-    if (typeof Buffer !== 'undefined') {
-      return Buffer.from(b64, 'base64').toString('utf-8');
-    }
     const binString = atob(b64);
-    const bytes = Uint8Array.from(binString, (m) => m.codePointAt(0) || 0);
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    const bytes = Uint8Array.from(binString, (character) => character.charCodeAt(0));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    return '';
+    return null;
   }
 }
 

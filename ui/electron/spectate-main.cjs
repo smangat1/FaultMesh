@@ -6,6 +6,8 @@ const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { spawn: spawnProcess } = require('child_process');
+const { StringDecoder } = require('node:string_decoder');
+const { createLiveReview } = require('./live-review.cjs');
 
 const HISTORY_IMPORT_TIMEOUT_MS = 120000;
 
@@ -15,6 +17,11 @@ const CHANNELS = Object.freeze({
   stop: 'faultmesh:spectate:stop',
   openRecording: 'faultmesh:spectate:open-recording',
   event: 'faultmesh:spectate:event',
+  liveReview: 'faultmesh:replay:live-review',
+  liveFile: 'faultmesh:replay:live-file',
+  earlierActivity: 'faultmesh:replay:earlier-activity',
+  savedReviews: 'faultmesh:replay:saved-reviews',
+  openSavedReview: 'faultmesh:replay:open-saved-review',
   listHistory: 'faultmesh:spectate:list-history',
   listPrompts: 'faultmesh:spectate:list-prompts',
   searchHistory: 'faultmesh:spectate:search-history',
@@ -29,6 +36,7 @@ const CHANNELS = Object.freeze({
   cancelNarration: 'faultmesh:replay:cancel-narration',
   rerunNarration: 'faultmesh:replay:rerun-narration',
   explainStep: 'faultmesh:replay:explain-step',
+  explainCode: 'faultmesh:replay:explain-code',
   summarizeSelection: 'faultmesh:replay:summarize-selection',
   narrationEvent: 'faultmesh:replay:narration-event',
 });
@@ -134,9 +142,11 @@ function validateSpectateRecord(record) {
   };
   requireKeys(record, required[record.event]);
   const optional = {
-    session_started: [],
+    session_started: ['replay_session_id'],
     initial_snapshot: [],
-    file_changed: ['from_path', 'to_path', 'line_count', 'parse_error'],
+    file_changed: [
+      'from_path', 'to_path', 'line_count', 'parse_error', 'event_id', 'observed_at', 'replay_record_id',
+    ],
     source: [],
     diff: ['skipped_reason'],
     structure_update: ['parse_error'],
@@ -161,8 +171,20 @@ function validateSpectateRecord(record) {
   if ('path' in record && record.path !== null && typeof record.path !== 'string') {
     throw new Error('invalid spectate path');
   }
-  if ('parse_ok' in record && typeof record.parse_ok !== 'boolean') {
+  if ('parse_ok' in record && record.parse_ok !== null && typeof record.parse_ok !== 'boolean') {
     throw new Error('invalid parse status');
+  }
+  for (const key of ['replay_session_id', 'replay_record_id', 'event_id']) {
+    if (key in record && record[key] !== null && (
+      typeof record[key] !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(record[key])
+    )) {
+      throw new Error('invalid spectate evidence identity');
+    }
+  }
+  if ('observed_at' in record && record.observed_at !== null && (
+    typeof record.observed_at !== 'string' || Number.isNaN(Date.parse(record.observed_at))
+  )) {
+    throw new Error('invalid observation timestamp');
   }
   if (record.event === 'file_changed') {
     if (!['created', 'modified', 'deleted', 'renamed'].includes(record.kind)) {
@@ -268,7 +290,7 @@ function attachSpectateBridge({
   dialog,
   window,
   indexPath,
-  command = process.env.FAULTMESH_EXECUTABLE || 'faultmesh',
+  command,
   spawn = spawnProcess,
   maxLineBytes = 1024 * 1024,
   terminationGraceMs = 750,
@@ -287,6 +309,22 @@ function attachSpectateBridge({
   let onDemandChild = null;
   let queuedOnDemand = null;
   let historyIndexChild = null;
+  const liveReview = createLiveReview({
+    spawn, command, runJsonCommand,
+    send: (record) => {
+      if (!disposed && !window.isDestroyed()) window.webContents.send(CHANNELS.liveReview, record);
+    },
+  });
+  const savedReview = createLiveReview({
+    spawn, command, runJsonCommand,
+    send: (record) => {
+      if (!disposed && !window.isDestroyed()) {
+        window.webContents.send(CHANNELS.liveReview, { ...record, saved: true });
+      }
+    },
+  });
+  let savedReviewIds = new Set();
+  let importedReview;
 
   function assertTrustedSender(event) {
     if (disposed) throw new Error('spectate bridge is closed');
@@ -369,9 +407,12 @@ function attachSpectateBridge({
     return realFile;
   }
 
-  function runJsonCommand(args, { timeoutMs = 30000, maxBytes = 1024 * 1024 } = {}) {
+  function runJsonCommand(args, { timeoutMs = 30000, maxBytes = 1024 * 1024, signal } = {}) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(new Error('superseded replay read'));
       let stdout = '';
+      let stdoutBytes = 0;
+      const decoder = new StringDecoder('utf8');
       let stderr = '';
       let settled = false;
       let proc;
@@ -379,6 +420,7 @@ function attachSpectateBridge({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         callback();
       };
       try {
@@ -395,10 +437,16 @@ function attachSpectateBridge({
         proc.kill('SIGTERM');
         finish(() => reject(new Error(`${args[0]} timed out`)));
       }, timeoutMs);
+      const abort = () => {
+        proc.kill('SIGTERM');
+        finish(() => reject(new Error('superseded replay read')));
+      };
+      signal?.addEventListener('abort', abort, { once: true });
       timer.unref?.();
       proc.stdout.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
-        if (Buffer.byteLength(stdout) > maxBytes) {
+        stdoutBytes += chunk.length;
+        stdout += decoder.write(chunk);
+        if (stdoutBytes > maxBytes) {
           proc.kill('SIGTERM');
           finish(() => reject(new Error(`${args[0]} output exceeded limit`)));
         }
@@ -413,7 +461,7 @@ function attachSpectateBridge({
           return;
         }
         try {
-          resolve(JSON.parse(stdout));
+          resolve(JSON.parse(stdout + decoder.end()));
         } catch (error) {
           reject(new Error(`${args[0]} returned invalid JSON`));
         }
@@ -443,6 +491,7 @@ function attachSpectateBridge({
 
   function syntheticSessionEnd(reason) {
     if (!parser || parser.sessionId === null || parser.lastEvent === 'session_ended') return;
+    liveReview.disconnect();
     sendRecord({
       schema_version: 'spectate-1.1',
       session_id: parser.sessionId,
@@ -500,7 +549,7 @@ function attachSpectateBridge({
   ipcMain.handle(CHANNELS.choose, async (event, ...args) => {
     assertTrusted(event, args);
     const result = await dialog.showOpenDialog(window, {
-      title: 'Choose a Python project to watch',
+      title: 'Choose a project to watch',
       properties: ['openDirectory', 'dontAddToRecent'],
     });
     if (result.canceled || result.filePaths.length !== 1) return null;
@@ -510,6 +559,7 @@ function attachSpectateBridge({
       throw new Error('selected project must be a real directory');
     }
     const root = fs.realpathSync(chosen);
+    if (child && selectedProject?.root !== root) await terminate(child, 'project_changed');
     selectedProject = {
       handle: crypto.randomUUID(),
       root,
@@ -523,15 +573,24 @@ function attachSpectateBridge({
     if (!selectedProject) throw new Error('choose a project before starting spectate');
     if (child) return { watching: true, displayName: selectedProject.displayName };
     stopping = false;
+    let replayId = null;
     parser = new SpectateStreamParser({
       maxLineBytes,
-      onRecord: sendRecord,
+      onRecord: (record) => {
+        sendRecord(record);
+        if (record.event === 'session_started') replayId = record.replay_session_id;
+        if (record.event === 'initial_snapshot' && replayId) {
+          liveReview.start(replayId);
+          replayId = null;
+        }
+      },
       onError: (error) => {
         console.error('Rejected FaultMesh spectate output:', error.message);
         const active = child;
         if (active) void terminate(active, 'invalid_child_output', true);
       },
     });
+    const activeParser = parser;
     const active = spawn(
       command,
       [
@@ -539,27 +598,63 @@ function attachSpectateBridge({
         selectedProject.root,
         '--max-stdout-line-bytes',
         String(maxLineBytes),
+        '--review-only',
       ],
       { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
     );
     child = active;
-    active.stdout.on('data', (chunk) => parser?.push(chunk));
-    active.stdout.on('end', () => parser?.end());
+    active.stdout.on('data', (chunk) => {
+      if (parser === activeParser) activeParser.push(chunk);
+    });
+    active.stdout.on('end', () => {
+      if (parser === activeParser) activeParser.end();
+    });
     active.stderr.on('data', (chunk) => {
       const message = String(chunk).slice(0, 4096).trim();
       if (message) console.error(`FaultMesh spectate: ${message}`);
     });
-    active.once('error', () => {
+    active.once('error', (error) => {
       console.error('FaultMesh spectate child failed:', error.message);
       if (child === active) child = null;
-      syntheticSessionEnd('child_process_error');
+      if (parser === activeParser) syntheticSessionEnd('child_process_error');
     });
     active.once('close', (code, signalName) => {
       if (child === active) child = null;
+      if (parser !== activeParser) return;
       if (!stopping) syntheticSessionEnd(`child_exit:${code ?? signalName ?? 'unknown'}`);
       stopping = false;
     });
     return { watching: true, displayName: selectedProject.displayName };
+  });
+
+  ipcMain.handle(CHANNELS.liveFile, async (event, ...args) => {
+    assertTrustedSender(event);
+    if (args.length !== 3 && !(args.length === 4 && args[3] === true)) {
+      throw new Error('expected recording, checkpoint, and file');
+    }
+    return (args[3] ? savedReview : liveReview).readFile(...args.slice(0, 3));
+  });
+  ipcMain.handle(CHANNELS.earlierActivity, async (event, ...args) => {
+    assertTrustedSender(event);
+    if (args.length !== 3 && !(args.length === 4 && args[3] === true)) {
+      throw new Error('expected recording, history boundary, and page size');
+    }
+    return (args[3] ? savedReview : liveReview).readEarlier(...args.slice(0, 3));
+  });
+  ipcMain.handle(CHANNELS.savedReviews, async (event, ...args) => {
+    assertTrusted(event, args);
+    const items = await runJsonCommand(['replay-sessions', '--saved-live'], { timeoutMs: 10000 });
+    if (!Array.isArray(items) || items.length > 50 || !items.every((item) =>
+      item && validSessionId(item.id) && typeof item.project === 'string' && typeof item.createdAt === 'string')) {
+      throw new Error('saved recordings list is unavailable');
+    }
+    savedReviewIds = new Set(items.map(({ id }) => id));
+    return items;
+  });
+  ipcMain.handle(CHANNELS.openSavedReview, (event, ...args) => {
+    assertTrustedSender(event);
+    if (args.length !== 1 || !savedReviewIds.has(args[0])) throw new Error('select a listed recording');
+    savedReview.start(args[0]);
   });
 
   ipcMain.handle(CHANNELS.linkSessionProject, async (event, ...args) => {
@@ -745,6 +840,8 @@ function attachSpectateBridge({
     assertTrusted(event, args);
     return new Promise((resolve, reject) => {
       let stdout = '';
+      let stdoutBytes = 0;
+      const decoder = new StringDecoder('utf8');
       let stderr = '';
       let timer = null;
       let proc = null;
@@ -767,8 +864,9 @@ function attachSpectateBridge({
       timer.unref?.();
 
       proc.stdout.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
-        if (stdout.length > 64 * 1024 * 1024) {
+        stdoutBytes += chunk.length;
+        stdout += decoder.write(chunk);
+        if (stdoutBytes > 64 * 1024 * 1024) {
           try {
             proc.kill('SIGTERM');
           } catch (_) {}
@@ -789,7 +887,7 @@ function attachSpectateBridge({
           return reject(new Error(`replay-history-list failed with code ${code}: ${stderr.slice(0, 1000)}`));
         }
         try {
-          const parsed = JSON.parse(stdout);
+          const parsed = JSON.parse(stdout + decoder.end());
           if (!parsed || !Array.isArray(parsed.roots) || !Array.isArray(parsed.sessions)) {
             return reject(new Error('invalid replay-history-list payload structure'));
           }
@@ -811,7 +909,7 @@ function attachSpectateBridge({
             project_display_name: String(s.project_display_name || ''),
             started_at: String(s.started_at || ''),
             ended_at: String(s.ended_at || ''),
-            prompt_count: Number.isSafeInteger(s.prompt_count) ? s.prompt_count : 0,
+            prompt_count: Number.isSafeInteger(s.prompt_count) ? s.prompt_count : null,
             first_prompt_preview: s.first_prompt_preview !== null && s.first_prompt_preview !== undefined ? String(s.first_prompt_preview) : null,
             format_version: s.format_version ? String(s.format_version) : null,
             parse_status: s.parse_status === 'ok' || s.parse_status === 'partial' || s.parse_status === 'unsupported' ? s.parse_status : 'unsupported',
@@ -850,6 +948,8 @@ function attachSpectateBridge({
     }
     return new Promise((resolve, reject) => {
       let stdout = '';
+      let stdoutBytes = 0;
+      const decoder = new StringDecoder('utf8');
       let stderr = '';
       let proc;
       let timer;
@@ -868,8 +968,9 @@ function attachSpectateBridge({
       }, 30000);
       timer.unref?.();
       proc.stdout.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
-        if (stdout.length > 8 * 1024 * 1024) {
+        stdoutBytes += chunk.length;
+        stdout += decoder.write(chunk);
+        if (stdoutBytes > 8 * 1024 * 1024) {
           try { proc.kill('SIGTERM'); } catch (_) {}
           clearTimeout(timer);
           reject(new Error('replay-history-prompts output exceeded 8 MB limit'));
@@ -883,7 +984,7 @@ function attachSpectateBridge({
           return reject(new Error(`replay-history-prompts failed with code ${code}: ${stderr.slice(0, 1000)}`));
         }
         try {
-          const parsed = JSON.parse(stdout);
+          const parsed = JSON.parse(stdout + decoder.end());
           if (!parsed || !Array.isArray(parsed.prompts)) {
             return reject(new Error('invalid replay-history-prompts payload structure'));
           }
@@ -1073,6 +1174,7 @@ function attachSpectateBridge({
           }
           const text = fs.readFileSync(tempOut, 'utf-8');
           cleanupTemp();
+          importedReview = { sessionId, tool, source: source === 'replay_store' ? 'store' : 'history' };
           // Return name, text, size: no local paths sent to renderer!
           resolve({
             name: `${sessionId}.json`,
@@ -1201,7 +1303,7 @@ function attachSpectateBridge({
     const [sessionId, tool] = args;
     if (!validSessionId(sessionId)) throw new Error('invalid or unsafe sessionId');
     if (tool !== 'codex' && tool !== 'claude_code') throw new Error('unsupported narration tool');
-    if (narrationChild) throw new Error('narration is already running');
+    if (narrationChild || onDemandChild) throw new Error('narration is already running');
     const commandArgs = ['replay-narrate-session', sessionId, '--tool', tool];
     if (rerun) commandArgs.push('--rerun');
     try {
@@ -1364,6 +1466,10 @@ function attachSpectateBridge({
       ? ['replay-explain-step', sessionId, String(start), '--tool', tool]
       : ['replay-summarize-selection', sessionId, String(start), String(end), '--tool', tool];
     commandArgs.push(...linkedProjectArgs(sessionId));
+    return enqueueOnDemand(commandArgs, kind);
+  }
+
+  function enqueueOnDemand(commandArgs, kind) {
     return new Promise((resolve, reject) => {
       const request = { commandArgs, kind, resolve, reject };
       if (onDemandChild) {
@@ -1403,9 +1509,12 @@ function attachSpectateBridge({
       startQueuedOnDemand();
     };
     let output = '';
+    let outputBytes = 0;
+    const decoder = new StringDecoder('utf8');
     active.stdout.on('data', (chunk) => {
-      output += chunk.toString('utf8');
-      if (Buffer.byteLength(output) > 8 * 1024 * 1024) {
+      output += decoder.write(chunk);
+      outputBytes += chunk.length;
+      if (outputBytes > 8 * 1024 * 1024) {
         active.kill('SIGTERM');
         settle(() => request.reject(new Error('on-demand narration output exceeded limit')));
       }
@@ -1423,7 +1532,7 @@ function attachSpectateBridge({
         return;
       }
       try {
-        const lines = output.split('\n').filter((line) => line.trim());
+        const lines = (output + decoder.end()).split('\n').filter((line) => line.trim());
         const parsed = JSON.parse(lines.at(-1) || '{}');
         if (!isPlainObject(parsed) || parsed.event !== 'result') {
           throw new Error('invalid on-demand narration output');
@@ -1432,6 +1541,10 @@ function attachSpectateBridge({
           settle(() => request.resolve({ step: parsed.step }));
         } else if (request.kind === 'selection' && isPlainObject(parsed.summary)) {
           settle(() => request.resolve({ summary: parsed.summary }));
+        } else if (request.kind === 'code' && isPlainObject(parsed.code)
+          && (parsed.code.status === 'explained' && typeof parsed.code.text === 'string'
+            || parsed.code.status === 'unavailable' && typeof parsed.code.message === 'string')) {
+          settle(() => request.resolve(parsed.code));
         } else throw new Error('invalid on-demand narration result');
       } catch (error) {
         settle(() => request.reject(error));
@@ -1449,6 +1562,35 @@ function attachSpectateBridge({
   ipcMain.handle(CHANNELS.explainStep, async (event, ...args) => (
     runOnDemand(event, args, 'explain')
   ));
+  ipcMain.handle(CHANNELS.explainCode, async (event, ...args) => {
+    assertTrustedSender(event);
+    const [request] = args;
+    if (args.length !== 1 || !isPlainObject(request)) throw new Error('invalid code selection');
+    const { recording, source, tool, sequence, prompt_sequence, path: file,
+      side, sha256, start_line, start_column, end_line, end_column } = request;
+    if (!validSessionId(recording) || !Number.isSafeInteger(sequence) || sequence < 1
+      || (prompt_sequence !== null && (!Number.isSafeInteger(prompt_sequence)
+        || prompt_sequence < 1 || prompt_sequence > sequence))
+      || typeof file !== 'string' || file.length > 1024 || /[\\:\u0000-\u001f]/.test(file)
+      || file.split('/').some((part) => !part || part === '.' || part === '..')
+      || !['before', 'after'].includes(side) || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+      || ![start_line, start_column, end_line, end_column].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 1048577)
+      || end_line < start_line || end_line === start_line && end_column <= start_column
+      || (source === 'history' ? !['codex', 'claude_code'].includes(tool)
+        : source !== 'store' || tool !== undefined)) {
+      throw new Error('invalid code selection');
+    }
+    const localStore = source === 'store' && (liveReview.ownsCheckpoint(recording, sequence)
+      || savedReview.ownsCheckpoint(recording, sequence));
+    const approvedImport = importedReview?.sessionId === recording && importedReview.source === source
+      && (source === 'store' || importedReview.tool === tool);
+    if (!localStore && !approvedImport) throw new Error('open the recording before explaining code');
+    const metadata = JSON.stringify({ recording, source, tool, sequence, prompt_sequence, path: file,
+      side, sha256, start_line, start_column, end_line, end_column });
+    if (Buffer.byteLength(metadata) > 8192) throw new Error('code selection exceeds metadata limit');
+    if (narrationChild) return { status: 'unavailable', message: 'Another local explanation is running.' };
+    return enqueueOnDemand(['replay-explain-code', '--', metadata], 'code');
+  });
   ipcMain.handle(CHANNELS.summarizeSelection, async (event, ...args) => (
     runOnDemand(event, args, 'selection')
   ));
@@ -1463,6 +1605,8 @@ function attachSpectateBridge({
       if (downloadChild) downloadChild.kill('SIGTERM');
       if (onDemandChild) onDemandChild.kill('SIGTERM');
       if (historyIndexChild) historyIndexChild.kill('SIGTERM');
+      liveReview.dispose();
+      savedReview.dispose();
       if (queuedOnDemand) queuedOnDemand.resolve({ superseded: true });
       narrationChild = null;
       downloadChild = null;
@@ -1472,6 +1616,10 @@ function attachSpectateBridge({
       ipcMain.removeHandler(CHANNELS.choose);
       ipcMain.removeHandler(CHANNELS.start);
       ipcMain.removeHandler(CHANNELS.stop);
+      ipcMain.removeHandler(CHANNELS.liveFile);
+      ipcMain.removeHandler(CHANNELS.earlierActivity);
+      ipcMain.removeHandler(CHANNELS.savedReviews);
+      ipcMain.removeHandler(CHANNELS.openSavedReview);
       ipcMain.removeHandler(CHANNELS.openRecording);
       ipcMain.removeHandler(CHANNELS.listHistory);
       ipcMain.removeHandler(CHANNELS.listPrompts);
@@ -1487,6 +1635,7 @@ function attachSpectateBridge({
       ipcMain.removeHandler(CHANNELS.cancelNarration);
       ipcMain.removeHandler(CHANNELS.rerunNarration);
       ipcMain.removeHandler(CHANNELS.explainStep);
+      ipcMain.removeHandler(CHANNELS.explainCode);
       ipcMain.removeHandler(CHANNELS.summarizeSelection);
       disposed = true;
     },

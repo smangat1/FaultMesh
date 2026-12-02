@@ -6,6 +6,9 @@ import { ReplayDiffViewer } from './ReplayDiffViewer';
 import { ReplayEvidenceInspector } from './ReplayEvidenceInspector';
 import { ReplayTimelineBar } from './ReplayTimelineBar';
 import { ReplayMiniMapDock } from './ReplayMiniMapDock';
+import { CodeReview } from './CodeReview';
+import { ImplementationReview } from './ImplementationReview';
+import type { CodeRange, CodeSelectionResponse } from '../../replay/reviewEvidence';
 import type { TimeModelOptions } from '../../replay/timeModel';
 import { formatClockTime, formatRecordedAt } from '../../replay/timeModel';
 import { plainReplayStepLabel } from '../../replay/stepLabel';
@@ -86,6 +89,10 @@ function usePrefersReducedMotion(): boolean {
 
 export interface ReplayWorkspaceProps {
   adapter: ReplayAdapter;
+  onBackToSession?: () => void;
+  desktopNavigation?: boolean;
+  desktopFocus?: { sequence: number };
+  onSetUpExplanation?: () => void;
   graphData?: GraphData | null;
   timelineOptions?: TimeModelOptions;
   defaultChaptersOpen?: boolean;
@@ -130,11 +137,16 @@ export interface ReplayWorkspaceProps {
   onCancelNarration?: () => void;
   onRerunNarration?: () => void;
   onExplainStep?: (sequence: number) => Promise<StepNarration | null>;
+  onExplainCode?: (range: CodeRange, promptSequence: number | null) => Promise<CodeSelectionResponse>;
   onSummarizeSelection?: (start: number, end: number) => Promise<SelectionSummary | null>;
 }
 
 export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
   adapter,
+  onBackToSession,
+  desktopNavigation = false,
+  desktopFocus,
+  onSetUpExplanation,
   graphData,
   timelineOptions,
   defaultChaptersOpen = false,
@@ -166,8 +178,11 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
   onCancelNarration,
   onRerunNarration,
   onExplainStep,
+  onExplainCode,
   onSummarizeSelection,
 }) => {
+  const primaryReview = desktopNavigation || Boolean(onBackToSession);
+  const [requestedEvent, setRequestedEvent] = useState<{ sequence: number }>();
   const timeline = useMemo(() => adapter.getTimeline(), [adapter]);
   const promptGroups = useMemo(() => adapter.getPromptGroups(), [adapter]);
   const [rawStepMode, setRawStepMode] = useState(false);
@@ -553,10 +568,16 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
         } else {
           setSelectedFile(null);
         }
-        requestStepExplanation(seq);
+        if (primaryReview) {
+          explanationTargetSequenceRef.current = seq;
+          latestExplanationSequenceRef.current = null;
+          setInstantStepNote(null);
+        } else {
+          requestStepExplanation(seq);
+        }
       }
     },
-    [adapter, requestStepExplanation, timeline]
+    [adapter, primaryReview, requestStepExplanation, timeline]
   );
 
   const handleUserSelectSequence = useCallback((seq: number) => {
@@ -572,7 +593,8 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
     const entries = timeline.filter((entry) => (
       entry.sequence >= prompt.startSequence && entry.sequence <= prompt.endSequence
     ));
-    const firstAction = entries.find((entry) => {
+    const firstChange = primaryReview ? entries.find((entry) => entry.changed_files.length > 0) : undefined;
+    const firstAction = firstChange || entries.find((entry) => {
       const record = adapter.getRecordForSequence(entry.sequence);
       return !(
         record?.prompt_text
@@ -586,7 +608,14 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
       );
     }) || entries[0];
     if (firstAction) handleSelectSequence(firstAction.sequence);
-  }, [adapter, handleSelectSequence, pausePlayback, promptGroups, timeline]);
+  }, [adapter, handleSelectSequence, pausePlayback, primaryReview, promptGroups, timeline]);
+
+  useEffect(() => {
+    if (!desktopFocus) return;
+    const prompt = promptGroups.find((item) =>
+      desktopFocus.sequence >= item.startSequence && desktopFocus.sequence <= item.endSequence);
+    if (prompt) handleSelectPrompt(prompt.id);
+  }, [desktopFocus, handleSelectPrompt, promptGroups]);
 
   useEffect(() => {
     if (!isPlaying) return undefined;
@@ -726,6 +755,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
 
       // Ignore keydown events whose target or activeElement is inside the mini map dock
       const target = e.target as HTMLElement | null;
+      if (target?.closest?.('.review-monaco')) return;
       if (
         (target && typeof target.closest === 'function' && target.closest('[data-testid="replay-minimap-dock"]')) ||
         (document.activeElement &&
@@ -761,15 +791,15 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
       } else if (e.key === 'ArrowRight' || e.key === 'k') {
         e.preventDefault();
         handleNextCheckpoint();
-      } else if (e.key === 'c' || e.key === 'C') {
+      } else if (!primaryReview && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
         pausePlayback();
         setIsChaptersOpen((prev) => !prev);
-      } else if (e.key === 'e' || e.key === 'E') {
+      } else if (!primaryReview && (e.key === 'e' || e.key === 'E')) {
         e.preventDefault();
         pausePlayback();
         setIsEvidenceOpen((prev) => !prev);
-      } else if (e.key === 'm' || e.key === 'M') {
+      } else if (!primaryReview && (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
         pausePlayback();
         setIsMiniMapOpen((prev) => !prev);
@@ -796,6 +826,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
     isMiniMapOpen,
     moveRawStep,
     pausePlayback,
+    primaryReview,
     togglePlayback,
   ]);
 
@@ -807,6 +838,74 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
   );
 
   const recordedAtLabel = currentEntry ? formatRecordedAt(currentEntry.captured_at, timelineOptions?.timeZone) : '';
+  const explain = (sequence: number) => {
+    if (!onDemandModelReady && !adapter.getNarration(sequence) && onSetUpExplanation) {
+      onSetUpExplanation();
+      return;
+    }
+    handleUserSelectSequence(sequence);
+    requestStepExplanation(sequence);
+  };
+
+  if (desktopNavigation) {
+    const records = promptRangeTimeline.map(({ sequence }) => adapter.getRecordForSequence(sequence));
+    const matchingLifecycle = records.filter((record) => record?.codex_activity === 'turn_completed'
+      || record?.codex_activity === 'turn_interrupted');
+    const lastLifecycle = matchingLifecycle[matchingLifecycle.length - 1];
+    const status = lastLifecycle?.codex_activity === 'turn_completed' ? 'Agent turn completed'
+      : lastLifecycle?.codex_activity === 'turn_interrupted' ? 'Agent turn interrupted'
+        : records.some((record) => record?.tool_name === 'FinalAnswer')
+          ? 'Agent final message recorded' : 'Agent status unavailable · historical recording';
+    const first = records.find((record) => record?.prompt_text)?.source_timestamp;
+    const last = lastLifecycle?.source_timestamp;
+    const seconds = first && last ? Math.floor((Date.parse(last) - Date.parse(first)) / 1000) : -1;
+    const event = requestedEvent && activePrompt && requestedEvent.sequence >= activePrompt.startSequence
+      && requestedEvent.sequence <= activePrompt.endSequence ? requestedEvent : undefined;
+    return <ImplementationReview
+      key={activePrompt?.id}
+      adapter={adapter}
+      entries={promptRangeTimeline}
+      prompt={activePrompt}
+      status={status}
+      elapsed={seconds >= 0 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed` : undefined}
+      partial={promptRangeTimeline.some((entry) => entry.record_type === 'gap' || entry.record_type === 'unsupported')}
+      requestedEvent={event}
+      onOverview={() => setRequestedEvent(undefined)}
+      onInspect={pausePlayback}
+      onExplain={onExplainStep && importedSessionId ? explain : undefined}
+      checkpointExplanation={{
+        sequence: currentSeq, text: narration?.explanation?.text ?? instantStepNote ?? undefined,
+        loading: explanationLoadingSequence === currentSeq,
+      }}
+      explainSelection={onExplainCode
+        ? (range) => onExplainCode(range, records.find((record) => record?.prompt_text)?.sequence ?? null)
+        : undefined}
+      controls={<details className="implementation-playback">
+        <summary>Replay controls</summary>
+        <div className="implementation-pages">
+          <button type="button" className="desktop-action" onClick={handlePrevCheckpoint}
+            disabled={currentIndex <= 0}>Previous</button>
+          <button type="button" className="desktop-action" onClick={togglePlayback}
+            disabled={!isPlaying && currentIndex >= navigationTimeline.length - 1}>
+            {isPlaying ? 'Pause replay' : 'Play replay'}
+          </button>
+          <button type="button" className="desktop-action" onClick={handleNextCheckpoint}
+            disabled={currentIndex >= navigationTimeline.length - 1}>Next</button>
+          <select aria-label="Replay speed" value={playbackSpeed}
+            onChange={(event) => setPlaybackSpeed(Number(event.target.value) as PlaybackSpeed)}>
+            {[1, 2, 4].map((speed) => <option key={speed} value={speed}>{speed}×</option>)}
+          </select>
+        </div>
+        <ReplayTimelineBar timeline={navigationTimeline} currentSequence={currentSeq}
+          onSelectSequence={(sequence) => {
+            handleUserSelectSequence(sequence);
+            setRequestedEvent({ sequence });
+          }}
+          onInteractionStart={pausePlayback} chapters={chapters} tests={allTests}
+          options={timelineOptions} stepLabels={stepLabels} foldedSequences={foldedSequences} />
+      </details>}
+    />;
+  }
 
   return (
     <div
@@ -826,6 +925,13 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
       data-motion={prefersReducedMotion ? 'reduced' : 'full'}
       onPointerDownCapture={handleWorkspacePointerDown}
     >
+      {primaryReview && !desktopNavigation && (
+        <div className="review-titlebar">
+          <strong>FaultMesh</strong>
+          <button type="button" onClick={onBackToSession}>{importedSessionId ? 'Back to session' : 'Back to sessions'}</button>
+          {session.source_title && <span className="review-session-title" title={session.source_title}>{session.source_title}</span>}
+        </div>
+      )}
       <div className="replay-workspace-header" data-testid="replay-workspace-header">
         <div className="replay-toolbar-cluster">
           <button
@@ -908,12 +1014,12 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
               {narrationProgress.done}/{narrationProgress.total}
             </span>
           )}
-          {plainMode && !narrationProgress && (
+          {!primaryReview && plainMode && !narrationProgress && (
             <span className="replay-muted-label" data-testid="replay-plain-mode">Plain mode</span>
           )}
         </div>
 
-        <div className="replay-toolbar-cluster" data-testid="replay-header-tools">
+        {!primaryReview && <div className="replay-toolbar-cluster" data-testid="replay-header-tools">
           <button
             type="button"
             onClick={() => {
@@ -1008,10 +1114,10 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
               <span className="sr-only">Re-run narration</span>
             </button>
           ) : null}
-        </div>
+        </div>}
       </div>
 
-      {sessionSummary && (
+      {!primaryReview && sessionSummary && (
         <div
           data-testid="replay-session-summary"
           style={{
@@ -1036,7 +1142,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
         </div>
       )}
 
-      {!rawStepMode && activePrompt && (
+      {!desktopNavigation && !rawStepMode && activePrompt && (
         <section className="replay-prompt-navigation" data-testid="replay-prompt-navigation">
           <nav className="replay-prompt-rail" aria-label="Prompts" data-testid="replay-prompt-rail">
             {promptGroups.map((prompt, index) => (
@@ -1047,17 +1153,17 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
                 aria-current={prompt.id === activePrompt.id ? 'true' : undefined}
                 onClick={() => handleSelectPrompt(prompt.id)}
                 data-testid={`replay-prompt-nav-${index}`}
-                title={prompt.promptText || `Prompt recorded at step ${prompt.startSequence}`}
+                title={prompt.promptText || `Recorded activity at step ${prompt.startSequence}`}
               >
-                <span>{index + 1}</span>
+                {!primaryReview && <span>{index + 1}</span>}
                 <strong>
                   {prompt.promptText?.split(/\r?\n/)[0]
-                    || `Prompt recorded at step ${prompt.startSequence}`}
+                    || `${primaryReview ? 'Recorded activity' : 'Prompt recorded'} at step ${prompt.startSequence}`}
                 </strong>
               </button>
             ))}
           </nav>
-          <details className="replay-prompt-context" data-testid="replay-prompt-context">
+          {!primaryReview && <details className="replay-prompt-context" data-testid="replay-prompt-context">
             <summary>
               <span>Prompt {activePromptIndex + 1}</span>
               <strong>
@@ -1181,7 +1287,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
                 )}
               </div>
             </div>
-          </details>
+          </details>}
         </section>
       )}
 
@@ -1210,7 +1316,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
       </div>
 
       {/* 3. Plain-language focus strip. Technical provenance stays collapsed. */}
-      <div className="replay-step-focus-strip" data-testid="replay-step-focus-strip">
+      {!primaryReview && <div className="replay-step-focus-strip" data-testid="replay-step-focus-strip">
         <div className="replay-step-focus-left">
           <span className="replay-step-plain-label" data-testid="replay-step-plain-label">
             {currentEntry ? stepLabels.get(currentEntry.sequence) : 'Recorded step'}
@@ -1234,9 +1340,52 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
             </dl>
           </details>
         )}
-      </div>
+      </div>}
 
-      {/* 4. Main Body: Timeline-First Focus Layout (Diff is Hero, On-Demand Panels Slide In) */}
+      {primaryReview ? (
+        <CodeReview
+          key={activePrompt?.id}
+          adapter={adapter}
+          compact={desktopNavigation}
+          entries={promptRangeTimeline}
+          prompt={activePrompt}
+          sequence={currentSeq}
+          onSelectSequence={handleUserSelectSequence}
+          onInteract={pausePlayback}
+          onExplain={onExplainStep && importedSessionId ? explain : undefined}
+        >
+          {(importedSessionId || narration || promptInterpretation) && (
+            <section className="review-explanation" aria-label="Local explanation">
+              <h2>Local explanation</h2>
+              {promptInterpretation && <p><strong>Model interpretation</strong> {promptInterpretation.text}</p>}
+              {narration?.explanation && <p data-testid="replay-ai-summary">
+                <strong>{narration.explanation.label}</strong> {narration.explanation.text}
+              </p>}
+              {explanationLoadingSequence === currentSeq && <p role="status">Checking this checkpoint with the local model…</p>}
+              {instantStepNote && <p role="status">{instantStepNote}</p>}
+              {importedSessionId && currentEntry && onExplainStep && (
+                <button type="button" onClick={() => explain(currentSeq)}>Explain checkpoint</button>
+              )}
+              {importedSessionId && (narrationProgress
+                ? <button type="button" onClick={onCancelNarration}>Stop summaries</button>
+                : onDemandModelReady && <button type="button" onClick={onRerunNarration}>Refresh explanations</button>)}
+              {importedSessionId && onSummarizeSelection && onDemandModelReady && (
+                <details>
+                  <summary>Summarize checkpoints</summary>
+                  <button type="button" onClick={() => handleRangeSelect(currentSeq, false)}>Set range start</button>
+                  <button type="button" disabled={selectionAnchor === null} onClick={() => handleRangeSelect(currentSeq, true)}>Set range end</button>
+                  <button type="button" disabled={!selectionRange || selectionLoading} onClick={handleSummarizeSelection}>
+                    {selectionRange ? `Summarize ${selectionRange.start}–${selectionRange.end}` : 'Summarize range'}
+                  </button>
+                  {selectionError && <p role="alert">{selectionError}</p>}
+                  {selectionSummary && <p>{selectionSummary.text}</p>}
+                </details>
+              )}
+            </section>
+          )}
+        </CodeReview>
+      ) : (
+      <>
       <div
         style={{
           display: 'flex',
@@ -1395,6 +1544,8 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
         active={showTips}
         onDismiss={() => setShowTips(false)}
       />
+      </>
+      )}
       {revertPlanOpen && (
         <div
           className="replay-revert-backdrop"
@@ -1484,7 +1635,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
         </div>
       )}
       <ReplayModelSetup
-        open={!showTips && modelSetupOpen}
+        open={(primaryReview || !showTips) && modelSetupOpen}
         message={modelSetupMessage}
         busy={modelSetupBusy}
         progress={modelDownloadProgress}
@@ -1493,7 +1644,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
         onSkip={() => onSkipModelSetup?.()}
       />
       <WatchProjectPrompt
-        open={showWatchPrompt && !showTips && !modelSetupOpen}
+        open={!primaryReview && showWatchPrompt && !showTips && !modelSetupOpen}
         hasBridge={hasSpectateBridge}
         busy={watchProjectBusy}
         onChoose={() => void handleWatchProject()}

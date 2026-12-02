@@ -2285,7 +2285,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
           }}
         >
           {isLive
-            ? 'No Python files found in this folder. Pick the folder that contains your .py code.'
+            ? 'No eligible text files found in this folder. Choose another project folder.'
             : isRealImport
             ? 'Structure file contains no symbols. The project may be empty or filtered out.'
             : 'No graph nodes or source files are recorded for this run.'}
@@ -2743,7 +2743,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
           }}
         >
           <span>
-            Map shows your Python files and static call links. Click any file or function to trace connections, or use Diff to inspect changes.
+            Map shows files and any available static links. Click any file or function to trace connections, or use Diff to inspect changes.
           </span>
         </div>
       )}
@@ -2768,7 +2768,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
           }}
         />
 
-        {/* Empty state when 0 Python files in watched folder */}
+        {/* Empty state when 0 text files in watched folder */}
         {isLive && (graphData.files?.length ?? 0) === 0 && (
           <div
             data-testid="map-empty-state"
@@ -2787,10 +2787,10 @@ export const GraphView: React.FC<GraphViewProps> = ({
             }}
           >
             <div style={{ fontSize: '14px', fontWeight: 600, color: '#f8fafc' }}>
-              No Python files found in this folder
+              No eligible text files found in this folder
             </div>
             <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              Pick the folder that contains your .py code.
+              Choose another project folder.
             </div>
           </div>
         )}

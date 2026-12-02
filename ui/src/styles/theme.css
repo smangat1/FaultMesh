@@ -1,4 +1,5 @@
 @import './replay.css';
+@import './desktop-review.css';
 
 :root {
   /* FaultMesh UI system: 4px rhythm, one blue accent, two semantic colors. */
@@ -765,17 +766,6 @@ button:disabled {
   font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 1;
-}
-
-.faultmesh-wordmark::before {
-  width: 22px;
-  height: 22px;
-  border: 1px solid var(--accent);
-  border-radius: 7px;
-  background:
-    linear-gradient(135deg, transparent 42%, var(--accent) 43% 48%, transparent 49%),
-    linear-gradient(45deg, transparent 42%, var(--accent) 43% 48%, transparent 49%);
-  content: '';
 }
 
 .badge-status.sample,
