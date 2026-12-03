@@ -225,7 +225,7 @@ export function CodeReview({ adapter, entries, prompt, sequence, onSelectSequenc
   onSelectSequence: (sequence: number) => void;
   onInteract: () => void;
   onExplain?: (sequence: number) => void;
-  explainSelection?: (range: CodeRange) => Promise<CodeSelectionResponse>;
+  explainSelection?: (range: CodeRange, requestId?: string) => Promise<CodeSelectionResponse>;
   children?: ReactNode;
   loadFile?: (sequence: number, path: string) => Promise<FileEvidence>;
   promptLabel?: string;

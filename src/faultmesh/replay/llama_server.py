@@ -33,6 +33,7 @@ class LlamaServerStatus(BaseModel):
     message: str
     endpoint: str | None = None
     port: int | None = None
+    timed_out: bool = False
 
 
 def _free_loopback_port() -> int:
@@ -152,7 +153,7 @@ class LlamaServer:
             time.sleep(0.05)
         self.stop()
         self._status = LlamaServerStatus(
-            ready=False, message="Narration engine did not become ready in time."
+            ready=False, message="Narration engine did not become ready in time.", timed_out=True
         )
         return self._status
 

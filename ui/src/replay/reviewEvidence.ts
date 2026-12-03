@@ -12,13 +12,14 @@ export interface FileEvidence {
   after: string | null;
   source: string | null;
   sourceLabel: string;
+  sourceVerified?: boolean;
   patch: string | null;
   changedAt: number | null;
   renamedFrom: string | null;
 }
 
 export type CodeRange = {
-  path: string; side: 'before' | 'after'; sha256: string; sequence: number;
+  path: string; side: 'before' | 'after' | 'patch'; sha256: string; sequence: number;
   start_line: number; start_column: number; end_line: number; end_column: number;
 };
 
@@ -30,8 +31,15 @@ export type CodeSelectionRequest = CodeRange & {
 export type CodeSelectionResponse =
   | { status: 'explained'; text: string; model: string; cached: boolean;
       input_tokens: number | null; output_tokens: number | null }
-  | { status: 'unavailable'; message: string }
+  | { status: 'unavailable'; message: string; refresh_model_status?: boolean }
+  | { status: 'failed' | 'timed_out' | 'cancelled'; message: string }
   | { superseded: true };
+
+export type ContextQuestionResponse =
+  | { status: 'ready'; question: string }
+  | { status: 'unavailable'; message: string };
+
+export type CodeExplanationStage = 'queued' | 'preparing' | 'starting' | 'generating' | 'cancelling';
 
 export function indexReviewChanges(entries: TimelineEntry[]) {
   const files = new Map<string, ReviewChange[]>();

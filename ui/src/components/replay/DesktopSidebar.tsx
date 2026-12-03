@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Folder, MessageSquare, Play, RefreshCw, Search, Terminal } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder, MessageSquare, RefreshCw, Search, Terminal } from 'lucide-react';
 import type {
   HistoryPromptSummary, HistorySearchSession, HistorySession, SavedReview, SpectateBridge,
 } from '../../spectate/types';
@@ -30,7 +30,6 @@ type Props = {
   onLive: (target: LiveTarget) => void;
   savedView?: { id: string; target: LiveTarget; prompts: LiveReviewState['prompts'] } | null;
   onSaved?: (recording: SavedReview, target: LiveTarget) => void;
-  onWatchProject?: () => void;
 };
 
 type PromptState = { digest?: string; prompts?: HistoryPromptSummary[]; error?: string };
@@ -55,7 +54,7 @@ function targetFor(session: HistorySession): SessionTarget {
 export function DesktopSidebar({
   bridge, selected, activePrompt, onSession, onPrompt,
   live, liveProject, watching, liveOpen, liveTarget, onLive,
-  savedView, onSaved, onWatchProject,
+  savedView, onSaved,
 }: Props) {
   const [sessions, setSessions] = useState<HistorySession[]>([]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -296,28 +295,25 @@ export function DesktopSidebar({
               const selectedGroup = group.some((session) => session.session_id === selected?.id && session.tool === selected.tool);
               const open = expanded[key] ?? (selectedGroup || groupIndex === 0);
               return <section key={key}>
-                <div className="desktop-project-header">
-                  <button type="button" className="desktop-project-row" aria-expanded={open}
-                    onClick={() => setExpanded((value) => ({ ...value, [key]: !open }))}>
-                    {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <Folder size={14} /><strong>{group[0].project_display_name}</strong>
-                    <small>{group.length}</small>
-                  </button>
-                  {onWatchProject && (
-                    <button type="button" className="desktop-project-watch" title="Watch a project live"
-                      aria-label={`Watch ${group[0].project_display_name} live`} onClick={onWatchProject}>
-                      <Play size={10} /><span>Watch</span>
-                    </button>
+                <button type="button" className="desktop-project-row" aria-expanded={open}
+                  onClick={() => setExpanded((value) => ({ ...value, [key]: !open }))}>
+                  {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <Folder size={14} /><strong>{group[0].project_display_name}</strong>
+                  {watching && liveProject === group[0].project_display_name && (
+                    <span className="desktop-live-dot" title="Watching live" aria-label="Watching live" />
                   )}
-                </div>
+                  <small>{group.length}</small>
+                </button>
                 {open && group.map((session) => {
                   const target = targetFor(session);
                   const sessionKey = `${target.tool}:${target.id}`;
-                  const current = selected?.source === 'history' && target.id === selected.id
-                    && target.tool === selected.tool && !liveOpen;
+                  const sessionExpanded = selected?.source === 'history' && target.id === selected.id
+                    && target.tool === selected.tool;
+                  const current = sessionExpanded && !liveOpen;
                   const index = indexes[sessionKey];
                   return <div key={sessionKey}>
                     <button type="button" className="desktop-session-row" aria-current={current || undefined}
+                      aria-expanded={sessionExpanded}
                       data-testid={`desktop-session-${session.session_id}`}
                       onClick={() => {
                         onSession(target);
@@ -331,16 +327,26 @@ export function DesktopSidebar({
                         </small>
                       </span>
                     </button>
-                    {current && (
+                    {sessionExpanded && (
                       <div className="desktop-prompt-list">
                         {!index?.prompts && !index?.error && <p role="status">Loading prompts…</p>}
-                        {index?.error && <p role="status">{index.error}</p>}
+                        {index?.error && (
+                          <div className="desktop-prompt-error">
+                            <p role="alert">{index.error}</p>
+                            <button type="button" className="desktop-prompt-row" onClick={() => fetchPrompts(session, target)}>
+                              Retry loading prompts
+                            </button>
+                          </div>
+                        )}
                         {index?.prompts?.length === 0 && !index.error && (
-                          <p>{session.prompt_count === 0 ? 'No user prompts recorded.' : 'Prompt text unavailable.'}</p>
+                          <p>{session.parse_status === 'unsupported'
+                            ? 'Prompt history is unavailable for this recording format.'
+                            : session.prompt_count === 0 ? 'No user prompts recorded.' : 'Prompt text unavailable.'}</p>
                         )}
                         {index?.prompts?.map((prompt) => (
                           <button type="button" className="desktop-prompt-row" key={`${prompt.prompt_id}:${prompt.start_sequence}`}
-                            title={promptTitle(prompt.first_line)} aria-current={activePrompt === prompt.start_sequence || undefined}
+                            title={promptTitle(prompt.first_line)}
+                            aria-current={!liveOpen && activePrompt === prompt.start_sequence || undefined}
                             data-testid={`desktop-prompt-${prompt.start_sequence}`}
                             onClick={() => onPrompt(target, prompt.start_sequence)}>
                             <MessageSquare size={12} /><span>{promptTitle(prompt.first_line)}</span>

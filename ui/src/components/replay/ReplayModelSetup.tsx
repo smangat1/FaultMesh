@@ -1,12 +1,21 @@
-import React from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 
 interface ReplayModelSetupProps {
   open: boolean;
   message: string;
   busy: boolean;
   progress?: { downloaded: number; total: number } | null;
-  onDownload: () => void;
-  onChoose: () => void;
+  filename?: string | null;
+  error?: string | null;
+  downloading?: boolean;
+  checking?: boolean;
+  stateLabel?: string;
+  retryLabel?: string;
+  onDownload?: () => void;
+  onChoose?: () => void;
+  onCancelDownload?: () => void;
+  onRetry?: () => void;
+  onClose?: () => void;
   onSkip: () => void;
 }
 
@@ -17,62 +26,63 @@ export const ReplayModelSetup: React.FC<ReplayModelSetupProps> = ({
   progress,
   onDownload,
   onChoose,
-  onSkip,
+  onSkip, filename, error, downloading, onCancelDownload, onRetry, retryLabel, onClose, checking, stateLabel,
 }) => {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const modal = dialog.current;
+    if (!open || !modal) return undefined;
+    const previous = document.activeElement;
+    if (typeof modal.showModal === 'function') modal.showModal();
+    else modal.setAttribute('open', '');
+    return () => {
+      if (modal.open && typeof modal.close === 'function') modal.close();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, [open]);
   if (!open) return null;
-  const percentage = progress && progress.total > 0
-    ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
-    : null;
+  const total = progress?.total ?? 0;
+  const downloaded = Math.min(total, Math.max(0, progress?.downloaded ?? 0));
+  const percentage = total > 0 ? Math.floor(downloaded * 100 / total) : null;
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Set up local narration"
-      data-testid="replay-model-setup"
-      style={{
-        position: 'absolute',
-        inset: 0,
-        zIndex: 1100,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        background: 'rgba(3, 5, 9, 0.78)',
-        padding: '24px',
-      }}
-    >
-      <div
-        style={{
-          width: 'min(480px, 100%)',
-          padding: '24px',
-          borderRadius: '14px',
-          border: '1px solid var(--replay-border-card, rgba(255,255,255,0.09))',
-          background: 'var(--replay-bg-surface-1, #0d111a)',
-          boxShadow: '0 24px 80px rgba(0,0,0,0.45)',
-        }}
-      >
-        <div style={{ fontSize: '16px', fontWeight: 650, marginBottom: '8px' }}>
-          Set up local narration
+    <dialog ref={dialog} className="local-ai-setup" aria-modal="true" aria-label="Local AI setup"
+      onCancel={(event) => { event.preventDefault(); (onClose ?? onSkip)(); }}
+      data-testid="replay-model-setup">
+      <div className="local-ai-card">
+        <div className="local-ai-heading">
+          <h2>Local AI setup</h2>
+          {onClose && <button type="button" className="btn-ghost" autoFocus onClick={onClose}>Close</button>}
         </div>
-        <p style={{ color: 'var(--replay-text-muted, #8b97ad)', fontSize: '12px', lineHeight: 1.6 }}>
-          {message} Narration runs on this machine. Session evidence is redacted before the model sees it.
-        </p>
-        {percentage !== null && (
-          <div data-testid="replay-model-download-progress" style={{ fontSize: '11px', margin: '14px 0' }}>
-            Downloading recommended model… {percentage}%
+        <div className="local-ai-status" role="status">
+          {stateLabel && <strong>{stateLabel}</strong>}
+          <p>{message}</p>
+        </div>
+        {filename && <p className="local-ai-model-name">Configured model <strong>{filename}</strong></p>}
+        <p className="local-ai-model-name">Selected-code explanations run on this machine. Recorded evidence remains available without AI.</p>
+        {error && <p role="alert">{error}</p>}
+        {(downloading || percentage !== null) && (
+          <div className="local-ai-download" data-testid="replay-model-download-progress">
+            <label htmlFor="local-ai-download-progress">
+              {percentage === null ? 'Starting model download…'
+                : downloaded === total ? 'Download received. Verifying model…'
+                  : `Downloading model · ${percentage}%`}
+            </label>
+            <progress id="local-ai-download-progress"
+              max={total || undefined} value={percentage === null ? undefined : downloaded} />
           </div>
         )}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '18px' }}>
-          <button type="button" className="btn-primary" disabled={busy} onClick={onDownload}>
-            Download recommended 3B
-          </button>
-          <button type="button" className="btn-ghost" disabled={busy} onClick={onChoose}>
-            Choose my GGUF
-          </button>
-          <button type="button" className="btn-ghost" disabled={busy} onClick={onSkip}>
-            Keep plain mode
-          </button>
+        <div className="local-ai-actions">
+          {onChoose && <button type="button" className="btn-primary" disabled={busy || checking} onClick={onChoose}>
+            Choose existing GGUF
+          </button>}
+          {onDownload && <button type="button" className="btn-ghost" disabled={busy || checking} onClick={onDownload}>
+            Download Qwen2.5 3B
+          </button>}
+          {onCancelDownload && <button type="button" className="btn-ghost" onClick={onCancelDownload}>Cancel download</button>}
+          {onRetry && <button type="button" className="btn-ghost" disabled={busy || checking} onClick={onRetry}>{retryLabel}</button>}
+          <button type="button" className="btn-ghost" onClick={onSkip}>Continue without AI</button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 };

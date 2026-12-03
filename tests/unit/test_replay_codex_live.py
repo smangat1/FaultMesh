@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections import Counter
@@ -13,7 +14,9 @@ import pytest
 
 from faultmesh.replay import codex_live
 from faultmesh.replay.capture import capture_snapshot, text_skip_reason
+from faultmesh.replay.code_understanding import CodeSelection, code_evidence
 from faultmesh.replay.codex_live import CodexFollower
+from faultmesh.replay.live_review import live_file
 from faultmesh.replay.models import AgentDecision, AttributionStatus, CaptureLimits, CodexActivity
 from faultmesh.replay.store import ReplayStore, ReplayStoreError
 from faultmesh.replay.views import export_session
@@ -115,6 +118,14 @@ def test_partial_line_restart_prompt_identity_and_export(
         assert patch.file_state == "unknown" and patch.manifest_id is None
         assert patch.attribution_status == AttributionStatus.UNKNOWN
         assert patch.gap_reason == "codex_patch_paths_excluded"
+        recorded = live_file(store, session.id, patch.sequence, "sample.py")["patch"]
+        assert isinstance(recorded, str)
+        request = CodeSelection(
+            source="store", recording=session.id, sequence=patch.sequence, path="sample.py",
+            side="patch", sha256=hashlib.sha256(recorded.encode()).hexdigest(),
+            start_line=3, start_column=2, end_line=3, end_column=11,
+        )
+        assert code_evidence(request, database)["selected"] == "VALUE = 2"
         assert [r.tool_use_id for r in exported.records if r.tool_use_id == "call-first"] == [
             "call-first",
             "call-first",

@@ -2,16 +2,9 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import type { FaultMeshAdapter } from './adapter';
 import { FixtureAdapter, ImportedAdapter, LiveSpectateAdapter, EmptyAdapter, ReplayAdapter } from './adapter';
 import { validateReplayExport } from './replay/validators';
-import type {
-  ChapterRunRecord,
-  PromptClaimCheck,
-  PromptUnderstanding,
-  ReplayChapter,
-  SelectionSummary,
-  SessionSummary,
-  StepNarration,
-} from './replay/types';
-import type { HistoryRoot, HistorySession, NarrationEvent, SavedReview } from './spectate/types';
+import type { SelectionSummary, StepNarration } from './replay/types';
+import type { HistoryRoot, HistorySession, SavedReview } from './spectate/types';
+import { LocalAiContext, LocalAiSetup, useLocalAi } from './components/replay/localAi';
 import type { RunSummary, TestItem, GraphData, PinnedSymbol } from './types';
 import { Header, type WorkspaceActiveView } from './components/Header';
 import { Sidebar } from './components/Sidebar';
@@ -57,14 +50,7 @@ export interface AppProps {
   isDemo?: boolean;
 }
 
-type OnDemandValue = StepNarration | SelectionSummary | null;
 const HISTORY_PROMPT_POLL_MS = 5000;
-
-interface OnDemandTask {
-  run: () => Promise<OnDemandValue>;
-  resolve: (value: OnDemandValue) => void;
-  reject: (reason: unknown) => void;
-}
 
 function replayAdapterFromImport(
   result: { name: string; text: string; size: number },
@@ -105,6 +91,7 @@ export const App: React.FC<AppProps> = ({
   const [desktopSelection, setDesktopSelection] = useState<SessionTarget | null>(null);
   const [desktopFocus, setDesktopFocus] = useState<{ sequence: number }>();
   const [desktopLoading, setDesktopLoading] = useState(false);
+  const [failedPromptLoad, setFailedPromptLoad] = useState<{ target: SessionTarget; sequence?: number; message: string } | null>(null);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [desktopLiveTarget, setDesktopLiveTarget] = useState<LiveTarget>({ thread: null, prompt: null });
   const [desktopSaved, setDesktopSaved] = useState<SavedReview | null>(null);
@@ -187,21 +174,7 @@ export const App: React.FC<AppProps> = ({
   const selectedHistoryToolRef = useRef<string | null>(null);
   const historyPromptRefreshInFlightRef = useRef(false);
   const [narrationRevision, setNarrationRevision] = useState(0);
-  const [narrationProgress, setNarrationProgress] = useState<{
-    done: number;
-    total: number;
-    stage?: 'summarizing' | 'checking';
-  } | null>(null);
-  const [narrationError, setNarrationError] = useState<string | null>(null);
-  const [modelSetupOpen, setModelSetupOpen] = useState(false);
-  const [modelSetupMessage, setModelSetupMessage] = useState('Choose a local model to upgrade the template narration.');
-  const [modelSetupBusy, setModelSetupBusy] = useState(false);
-  const [modelDownloadProgress, setModelDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
-  const [plainMode, setPlainMode] = useState(false);
-  const [onDemandModelReady, setOnDemandModelReady] = useState(false);
-  const onDemandModelReadyRef = useRef(false);
-  const onDemandInFlightRef = useRef(false);
-  const queuedOnDemandRef = useRef<OnDemandTask | null>(null);
+  const localAi = useLocalAi(window.faultmeshSpectate);
 
   const handleToggleFolderExpanded = useCallback((folderKey: string) => {
     setExpandedFolderKeys((prev) => {
@@ -548,7 +521,8 @@ export const App: React.FC<AppProps> = ({
     async (
       result: { name: string; text: string; size: number },
       focusSequence?: number,
-    ): Promise<ReplayAdapter> => {
+      request?: number,
+    ): Promise<ReplayAdapter | null> => {
       const replayAdapter = replayAdapterFromImport(result, focusSequence);
       if (!isDemoActive) {
         const sequence = replayAdapter.getCurrentSequence();
@@ -556,6 +530,10 @@ export const App: React.FC<AppProps> = ({
         if (prompt?.fileChangingSequences[0] !== undefined) {
           replayAdapter.setCurrentSequence(prompt.fileChangingSequences[0]);
         }
+      }
+      const loadedRuns = await replayAdapter.getRuns();
+      if (request !== undefined && desktopRequest.current !== request) {
+        return null;
       }
       activeAdapterRef.current = replayAdapter;
       liveAdapterRef.current = null;
@@ -567,7 +545,6 @@ export const App: React.FC<AppProps> = ({
       setSelectedTestId(null);
       setIsAgentActive(false);
 
-      const loadedRuns = await replayAdapter.getRuns();
       setRuns(loadedRuns);
       if (loadedRuns.length > 0) {
         setActiveRunId(loadedRuns[0].id);
@@ -609,9 +586,6 @@ export const App: React.FC<AppProps> = ({
       source: 'history' | 'replay_store' = 'history',
       request?: number,
     ) => {
-      setSelectedHistoryTool(tool);
-      onDemandModelReadyRef.current = false;
-      setOnDemandModelReady(false);
       const bridge = window.faultmeshSpectate;
       if (!bridge?.importSession) {
         throw new Error('Desktop bridge is not available for session import');
@@ -620,56 +594,14 @@ export const App: React.FC<AppProps> = ({
         ? await bridge.importSession(sessionId, tool)
         : await bridge.importSession(sessionId, tool, source);
       if (request !== undefined && desktopRequest.current !== request) return;
-      await loadValidatedRecording(result, focusSequence);
-      if (request !== undefined && desktopRequest.current !== request) return;
+      const loaded = await loadValidatedRecording(result, focusSequence, request);
+      if (!loaded || (request !== undefined && desktopRequest.current !== request)) return;
       importedHistorySessionIdRef.current = sessionId;
       selectedHistoryToolRef.current = tool;
+      setSelectedHistoryTool(tool);
       setImportedHistorySessionId(sessionId);
       setImportedHistorySource(source);
       setHistoryPromptRefreshRevision(0);
-      setNarrationError(null);
-      setNarrationProgress(null);
-      setModelSetupOpen(false);
-      setPlainMode(false);
-      if (source === 'replay_store') {
-        setPlainMode(true);
-        return;
-      }
-      if (!bridge.modelStatus) {
-        setPlainMode(true);
-        return;
-      }
-      try {
-        const status = await bridge.modelStatus();
-        if (request !== undefined && desktopRequest.current !== request) return;
-        onDemandModelReadyRef.current = status.ready;
-        setOnDemandModelReady(status.ready);
-        if (request !== undefined) {
-          setPlainMode(true);
-          return;
-        }
-        if (status.ready && bridge.startNarration) {
-          try {
-            await bridge.startNarration(sessionId, tool);
-            const current = activeAdapterRef.current;
-            setNarrationProgress({
-              done: 0,
-              total: current instanceof ReplayAdapter ? current.getPromptGroups().length : 0,
-              stage: 'summarizing',
-            });
-          } catch (error) {
-            setNarrationError(error instanceof Error ? error.message : 'Local narration could not start.');
-          }
-          return;
-        }
-        setModelSetupMessage(status.message || 'Choose a local model to upgrade the template narration.');
-        setPlainMode(true);
-      } catch {
-        onDemandModelReadyRef.current = false;
-        setOnDemandModelReady(false);
-        setModelSetupMessage('Local narration setup could not be checked. Template mode is still available.');
-        setPlainMode(true);
-      }
     },
     [loadValidatedRecording]
   );
@@ -741,161 +673,6 @@ export const App: React.FC<AppProps> = ({
     selectedHistoryTool,
   ]);
 
-  const startNarrationForImportedSession = useCallback(async (rerun: boolean) => {
-    const sessionId = importedHistorySessionIdRef.current;
-    const tool = selectedHistoryToolRef.current;
-    const bridge = window.faultmeshSpectate;
-    if (!sessionId || !tool || !bridge) return;
-    setNarrationError(null);
-    setPlainMode(false);
-    setModelSetupOpen(false);
-    const current = activeAdapterRef.current;
-    setNarrationProgress({
-      done: 0,
-      total: current instanceof ReplayAdapter ? current.getPromptGroups().length : 0,
-      stage: 'summarizing',
-    });
-    try {
-      if (rerun) await bridge.rerunNarration?.(sessionId, tool);
-      else await bridge.startNarration?.(sessionId, tool);
-    } catch (error) {
-      setNarrationProgress(null);
-      setNarrationError(error instanceof Error ? error.message : 'Local narration could not start.');
-    }
-  }, []);
-
-  const checkModelAndStartNarration = useCallback(async () => {
-    const bridge = window.faultmeshSpectate;
-    if (!bridge?.modelStatus) return;
-    try {
-      const status = await bridge.modelStatus();
-      onDemandModelReadyRef.current = status.ready;
-      setOnDemandModelReady(status.ready);
-      if (status.ready) {
-        await startNarrationForImportedSession(false);
-      } else {
-        setModelSetupBusy(false);
-        setModelSetupMessage(status.message);
-        setModelSetupOpen(true);
-      }
-    } catch (error) {
-      onDemandModelReadyRef.current = false;
-      setOnDemandModelReady(false);
-      setModelSetupBusy(false);
-      setModelSetupMessage(error instanceof Error ? error.message : 'Local narration is not ready.');
-      setModelSetupOpen(true);
-    }
-  }, [startNarrationForImportedSession]);
-
-  useEffect(() => {
-    const bridge = window.faultmeshSpectate;
-    if (!bridge?.onNarrationEvent) return undefined;
-    return bridge.onNarrationEvent((event: NarrationEvent) => {
-      if (event.scope === 'download') {
-        if (event.event === 'progress') {
-          setModelDownloadProgress({ downloaded: event.downloaded_bytes, total: event.total_bytes });
-          return;
-        }
-        if (event.event === 'done') {
-          setModelSetupBusy(false);
-          setModelDownloadProgress(null);
-          void checkModelAndStartNarration();
-          return;
-        }
-        setModelSetupBusy(false);
-        setModelDownloadProgress(null);
-        setModelSetupMessage(event.message);
-        return;
-      }
-      if (event.event === 'baseline') {
-        const validation = validateReplayExport(event.export);
-        const replayAdapter = activeAdapterRef.current;
-        if (validation.success && replayAdapter instanceof ReplayAdapter) {
-          replayAdapter.replaceNarratedExport(validation.data!);
-          setNarrationRevision((value) => value + 1);
-          const total = replayAdapter.getPromptGroups().length;
-          setNarrationProgress({ done: 0, total, stage: 'summarizing' });
-        }
-        return;
-      }
-      if (event.event === 'chapter') {
-        const replayAdapter = activeAdapterRef.current;
-        if (replayAdapter instanceof ReplayAdapter && event.chapter && event.chapter_run) {
-          replayAdapter.applyChapterUpdate(
-            event.chapter as ReplayChapter,
-            event.chapter_run as ChapterRunRecord,
-          );
-          setNarrationRevision((value) => value + 1);
-        }
-        return;
-      }
-      if (event.event === 'prompt') {
-        const replayAdapter = activeAdapterRef.current;
-        if (replayAdapter instanceof ReplayAdapter && event.prompt_understanding) {
-          replayAdapter.applyPromptUnderstanding(
-            event.prompt_understanding as PromptUnderstanding,
-          );
-          setNarrationRevision((value) => value + 1);
-        }
-        setNarrationProgress({ done: event.done, total: event.total, stage: 'summarizing' });
-        return;
-      }
-      if (event.event === 'prompt-check') {
-        const replayAdapter = activeAdapterRef.current;
-        if (replayAdapter instanceof ReplayAdapter && event.prompt_check) {
-          replayAdapter.applyPromptClaimCheck(event.prompt_check as PromptClaimCheck);
-          setNarrationRevision((value) => value + 1);
-        }
-        setNarrationProgress({ done: event.done, total: event.total, stage: 'checking' });
-        return;
-      }
-      if (event.event === 'summary') {
-        const replayAdapter = activeAdapterRef.current;
-        if (replayAdapter instanceof ReplayAdapter && event.summary) {
-          replayAdapter.applySessionSummary(event.summary as SessionSummary);
-          setNarrationRevision((value) => value + 1);
-        }
-        return;
-      }
-      if (event.event === 'done') {
-        const validation = validateReplayExport(event.export);
-        const replayAdapter = activeAdapterRef.current;
-        if (validation.success && replayAdapter instanceof ReplayAdapter) {
-          replayAdapter.replaceNarratedExport(validation.data!);
-          setNarrationRevision((value) => value + 1);
-          setNarrationError(null);
-        } else {
-          setNarrationError('The local narration result was invalid; template mode is still available.');
-        }
-        setNarrationProgress(null);
-        return;
-      }
-      setNarrationProgress(null);
-      setNarrationError(event.message);
-    });
-  }, [checkModelAndStartNarration]);
-
-  const queueOnDemand = useCallback((run: () => Promise<OnDemandValue>) => (
-    new Promise<OnDemandValue>((resolve, reject) => {
-      const start = (task: OnDemandTask) => {
-        onDemandInFlightRef.current = true;
-        void task.run().then(task.resolve, task.reject).finally(() => {
-          onDemandInFlightRef.current = false;
-          const queued = queuedOnDemandRef.current;
-          queuedOnDemandRef.current = null;
-          if (queued) start(queued);
-        });
-      };
-      const task: OnDemandTask = { run, resolve, reject };
-      if (onDemandInFlightRef.current) {
-        queuedOnDemandRef.current?.resolve(null);
-        queuedOnDemandRef.current = task;
-        return;
-      }
-      start(task);
-    })
-  ), []);
-
   const explainImportedStep = useCallback(async (sequence: number): Promise<StepNarration | null> => {
     const sessionId = importedHistorySessionIdRef.current;
     const tool = selectedHistoryToolRef.current;
@@ -906,20 +683,17 @@ export const App: React.FC<AppProps> = ({
     }
     const cached = replayAdapter.getNarration(sequence);
     if (cached) return cached;
-    if (!onDemandModelReadyRef.current) return null;
-    const scheduled = await queueOnDemand(async () => {
-      const result = await bridge.explainStep!(sessionId, tool, sequence);
-      if ('superseded' in result) return null;
-      const step = result.step as StepNarration;
-      if (!step || step.sequence !== sequence || !step.claims) {
-        throw new Error('The local step explanation was invalid.');
-      }
-      replayAdapter.applyStepNarration(step);
-      setNarrationRevision((value) => value + 1);
-      return step;
-    });
-    return scheduled && 'sequence' in scheduled ? scheduled : null;
-  }, [queueOnDemand]);
+    if (localAi.status !== 'ready') return null;
+    const result = await bridge.explainStep(sessionId, tool, sequence);
+    if ('superseded' in result || replayAdapter !== activeAdapterRef.current) return null;
+    const step = result.step as StepNarration;
+    if (!step || step.sequence !== sequence || !step.claims) {
+      throw new Error('The local checkpoint explanation was invalid.');
+    }
+    replayAdapter.applyStepNarration(step);
+    setNarrationRevision((value) => value + 1);
+    return step;
+  }, [localAi.status]);
 
   const summarizeImportedSelection = useCallback(async (
     start: number,
@@ -928,53 +702,16 @@ export const App: React.FC<AppProps> = ({
     const sessionId = importedHistorySessionIdRef.current;
     const tool = selectedHistoryToolRef.current;
     const bridge = window.faultmeshSpectate;
-    if (!sessionId || !tool || !bridge?.summarizeSelection) return null;
-    if (!onDemandModelReadyRef.current) return null;
-    const scheduled = await queueOnDemand(async () => {
-      const result = await bridge.summarizeSelection!(sessionId, tool, start, end);
-      if ('superseded' in result) return null;
-      const summary = result.summary as SelectionSummary;
-      if (
-        !summary
-        || summary.start_sequence !== start
-        || summary.end_sequence !== end
-        || typeof summary.text !== 'string'
-      ) {
-        throw new Error('The local selection summary was invalid.');
-      }
-      return summary;
-    });
-    return scheduled && 'start_sequence' in scheduled ? scheduled : null;
-  }, [queueOnDemand]);
-
-  const handleDownloadModel = useCallback(() => {
-    const bridge = window.faultmeshSpectate;
-    if (!bridge?.downloadModel) return;
-    setModelSetupBusy(true);
-    setModelSetupMessage('Downloading the recommended local model…');
-    void bridge.downloadModel('qwen2.5-3b-instruct-q4-k-m').then((result) => {
-      if (!result.started) {
-        setModelSetupBusy(false);
-        setModelSetupMessage('A model download is already running.');
-      }
-    }).catch((error: unknown) => {
-      setModelSetupBusy(false);
-      setModelSetupMessage(error instanceof Error ? error.message : 'Model download failed.');
-    });
-  }, []);
-
-  const handleChooseModel = useCallback(() => {
-    const bridge = window.faultmeshSpectate;
-    if (!bridge?.chooseModel) return;
-    setModelSetupBusy(true);
-    void bridge.chooseModel().then((choice) => {
-      setModelSetupBusy(false);
-      if (choice) void checkModelAndStartNarration();
-    }).catch((error: unknown) => {
-      setModelSetupBusy(false);
-      setModelSetupMessage(error instanceof Error ? error.message : 'The model could not be selected.');
-    });
-  }, [checkModelAndStartNarration]);
+    if (!sessionId || !tool || !bridge?.summarizeSelection || localAi.status !== 'ready') return null;
+    const result = await bridge.summarizeSelection(sessionId, tool, start, end);
+    if ('superseded' in result) return null;
+    const summary = result.summary as SelectionSummary;
+    if (!summary || summary.start_sequence !== start || summary.end_sequence !== end
+      || typeof summary.text !== 'string') {
+      throw new Error('The local selection summary was invalid.');
+    }
+    return summary;
+  }, [localAi.status]);
 
   const handleResetToSampleDemo = useCallback(() => {
     liveAdapterRef.current = null;
@@ -990,12 +727,6 @@ export const App: React.FC<AppProps> = ({
     setImportedHistorySource('history');
     importedHistorySessionIdRef.current = null;
     selectedHistoryToolRef.current = null;
-    setNarrationProgress(null);
-    setNarrationError(null);
-    setModelSetupOpen(false);
-    setPlainMode(false);
-    onDemandModelReadyRef.current = false;
-    setOnDemandModelReady(false);
   }, []);
 
   const handleLiveStateChange = useCallback((state: LiveSpectateState) => {
@@ -1080,6 +811,9 @@ export const App: React.FC<AppProps> = ({
   const savedReview = useLiveReview(spectate.bridge, true);
   const openSaved = async (recording: SavedReview, target: LiveTarget) => {
     const request = ++desktopRequest.current;
+    setDesktopLoading(false);
+    setFailedPromptLoad(null);
+    setImportError(null);
     setDesktopSaved(recording);
     setSavedTarget(target);
     setSavedError(false);
@@ -1096,21 +830,31 @@ export const App: React.FC<AppProps> = ({
     if (project && spectate.bridge?.onLiveReview) {
       desktopRequest.current += 1;
       setDesktopLoading(false);
+      setFailedPromptLoad(null);
+      setImportError(null);
       setDesktopSaved(null);
       setDesktopLiveTarget({ thread: null, prompt: null });
       setCurrentScreen('entrance');
     }
     return project;
   };
+  const returnToLive = () => {
+    desktopRequest.current += 1;
+    setDesktopLoading(false);
+    setFailedPromptLoad(null);
+    setImportError(null);
+    setDesktopSaved(null);
+    const activePrompts = liveReview.state.prompts ?? [];
+    const active = [...activePrompts].reverse().find((prompt) => !prompt.ended) ?? activePrompts[activePrompts.length - 1];
+    setDesktopLiveTarget({ thread: active?.thread ?? null, prompt: null });
+    setCurrentScreen('entrance');
+  };
   const desktop = !isDemoActive && Boolean(spectate.bridge?.onLiveReview
     && spectate.bridge?.listHistory && spectate.bridge?.listPrompts);
   const selectDesktopSession = (target: SessionTarget) => {
-    if (currentScreen === 'workspace' && desktopSelection?.id === target.id
-      && desktopSelection.tool === target.tool && desktopSelection.source === target.source) return;
-    desktopRequest.current += 1;
-    setDesktopLoading(false);
     setDesktopSelection(target);
     setDesktopFocus(undefined);
+    setFailedPromptLoad(null);
     setImportError(null);
   };
   const openDesktopPrompt = async (target: SessionTarget, sequence?: number) => {
@@ -1120,6 +864,7 @@ export const App: React.FC<AppProps> = ({
       && activeAdapterRef.current instanceof ReplayAdapter;
     setDesktopSelection(target);
     setDesktopFocus(sequence === undefined ? undefined : { sequence });
+    setFailedPromptLoad(null);
     setImportError(null);
     if (sameSession) {
       setDesktopLoading(false);
@@ -1131,7 +876,11 @@ export const App: React.FC<AppProps> = ({
     try {
       await handleImportSession(target.id, target.tool, sequence, target.source, request);
     } catch (err) {
-      if (request === desktopRequest.current) setImportError(err instanceof Error ? err.message : String(err));
+      if (request === desktopRequest.current) {
+        const message = err instanceof Error ? err.message : String(err);
+        setFailedPromptLoad({ target, sequence, message });
+        setImportError(message);
+      }
     } finally {
       if (request === desktopRequest.current) setDesktopLoading(false);
     }
@@ -1290,6 +1039,7 @@ export const App: React.FC<AppProps> = ({
   const primaryReplay = activeView === 'replay' && activeAdapter instanceof ReplayAdapter && !isDemoActive;
 
   return (
+    <LocalAiContext.Provider value={localAi}>
     <div
       className={desktop ? 'desktop-app' : undefined}
       data-native-titlebar={spectate.bridge?.nativeTitlebar ? 'macos' : undefined}
@@ -1303,6 +1053,7 @@ export const App: React.FC<AppProps> = ({
         color: 'var(--text-primary)',
       }}
     >
+      <LocalAiSetup ai={localAi} />
       <input
         type="file"
         ref={recordingFileInputRef}
@@ -1337,8 +1088,29 @@ export const App: React.FC<AppProps> = ({
             <AlertTriangle size={15} color="#ef4444" />
             <span>{importError}</span>
           </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {failedPromptLoad && (
+            <button
+              type="button"
+              onClick={() => void openDesktopPrompt(failedPromptLoad.target, failedPromptLoad.sequence)}
+              style={{
+                background: 'rgba(255, 255, 255, 0.12)',
+                border: '1px solid rgba(252, 165, 165, 0.45)',
+                borderRadius: '4px',
+                color: '#fecaca',
+                cursor: 'pointer',
+                fontSize: '11.5px',
+                padding: '2px 8px',
+              }}
+            >
+              Retry
+            </button>
+          )}
           <button
-            onClick={() => setImportError(null)}
+            onClick={() => {
+              setImportError(null);
+              setFailedPromptLoad(null);
+            }}
             style={{
               background: 'none',
               border: 'none',
@@ -1351,6 +1123,7 @@ export const App: React.FC<AppProps> = ({
           >
             ✕
           </button>
+        </div>
         </div>
       )}
 
@@ -1372,11 +1145,25 @@ export const App: React.FC<AppProps> = ({
           {desktopLoading && <span className="desktop-loading-pill" role="status">Loading prompt…</span>}
         </div>
         <div className="desktop-chrome-actions">
+          <button type="button" className="desktop-action" onClick={localAi.openSetup}>Local AI</button>
+          {spectate.watching && (currentScreen !== 'entrance' || Boolean(desktopSaved)) && (
+            <>
+              <span className="desktop-recording-pill" role="status" data-testid="desktop-recording-indicator">
+                <i className="desktop-live-dot" aria-hidden="true" />
+                Recording {spectate.project?.displayName ?? 'project'}
+              </span>
+              <button type="button" className="desktop-action desktop-action-primary"
+                data-testid="return-to-live-btn" onClick={returnToLive}>
+                Return to live
+              </button>
+            </>
+          )}
           {spectate.watching && <button type="button" className="desktop-action"
             onClick={() => void spectate.stopWatching()}><Square size={13} />Stop watching</button>}
           <button type="button" className="desktop-action desktop-action-primary"
             data-testid="startup-select-project-btn" disabled={spectate.busy}
-            onClick={() => void startLiveProject()}><FolderOpen size={15} />Watch project</button>
+            title="Choose a project folder to watch live"
+            onClick={() => void startLiveProject()}><FolderOpen size={15} />Watch project…</button>
           <button type="button" className="desktop-icon" aria-label="Open recording"
             title="Open recording" onClick={() => void handleOpenRecordingDialog()}><FileUp size={16} /></button>
         </div>
@@ -1399,10 +1186,11 @@ export const App: React.FC<AppProps> = ({
             prompts: savedReview.state.recording === desktopSaved.id ? savedReview.state.prompts : [],
           } : null}
           onSaved={(recording, target) => void openSaved(recording, target)}
-          onWatchProject={() => void startLiveProject()}
           onLive={(target) => {
             desktopRequest.current += 1;
             setDesktopLoading(false);
+            setFailedPromptLoad(null);
+            setImportError(null);
             setDesktopSaved(null);
             setDesktopLiveTarget(target);
             setCurrentScreen('entrance');
@@ -1618,9 +1406,7 @@ export const App: React.FC<AppProps> = ({
                   desktopFocus={desktop ? desktopFocus : undefined}
                   graphData={graphData}
                   onBackToSession={!isDemoActive ? () => setCurrentScreen('selector') : undefined}
-                  onSetUpExplanation={importedHistorySource === 'history' && spectate.bridge?.modelStatus
-                    ? () => void checkModelAndStartNarration()
-                    : undefined}
+                  onSetUpExplanation={spectate.bridge?.modelStatus ? localAi.openSetup : undefined}
                   importedSessionId={importedHistorySessionId}
                   importedSessionTool={selectedHistoryTool}
                   importedSessionSource={importedHistorySource}
@@ -1646,35 +1432,26 @@ export const App: React.FC<AppProps> = ({
                     return spectate.bridge.revertPlan(sessionId, tool, start, end, source);
                   }}
                   narrationRevision={narrationRevision}
-                  narrationProgress={narrationProgress}
-                  narrationError={narrationError}
-                  modelSetupOpen={modelSetupOpen}
-                  modelSetupMessage={modelSetupMessage}
-                  modelSetupBusy={modelSetupBusy}
-                  modelDownloadProgress={modelDownloadProgress}
-                  plainMode={plainMode}
-                  onDemandModelReady={onDemandModelReady}
-                  onDownloadModel={handleDownloadModel}
-                  onChooseModel={handleChooseModel}
-                  onSkipModelSetup={() => {
-                    setModelSetupOpen(false);
-                    setPlainMode(true);
-                  }}
-                  onCancelNarration={() => {
-                    void window.faultmeshSpectate?.cancelNarration?.();
-                    setNarrationProgress(null);
-                  }}
-                  onRerunNarration={() => { void startNarrationForImportedSession(true); }}
-                  onExplainStep={importedHistorySource === 'history' && spectate.bridge?.explainStep ? explainImportedStep : undefined}
+                  plainMode
+                  onDemandModelReady={localAi.status === 'ready'}
+                  onExplainStep={!desktop && importedHistorySource === 'history' && spectate.bridge?.explainStep ? explainImportedStep : undefined}
                   onExplainCode={spectate.bridge?.explainCode && importedHistorySessionId
                     && (selectedHistoryTool === 'codex' || selectedHistoryTool === 'claude_code')
-                    ? (range, prompt_sequence) => spectate.bridge!.explainCode!({
+                    ? (range, prompt_sequence, requestId) => spectate.bridge!.explainCode!({
+                      ...range, recording: importedHistorySessionId, prompt_sequence,
+                      ...(importedHistorySource === 'history'
+                        ? { source: 'history', tool: selectedHistoryTool }
+                        : { source: 'store' }),
+                    }, requestId) : undefined}
+                  onContextQuestion={spectate.bridge?.contextQuestion && importedHistorySessionId
+                    && (selectedHistoryTool === 'codex' || selectedHistoryTool === 'claude_code')
+                    ? (range, prompt_sequence) => spectate.bridge!.contextQuestion!({
                       ...range, recording: importedHistorySessionId, prompt_sequence,
                       ...(importedHistorySource === 'history'
                         ? { source: 'history', tool: selectedHistoryTool }
                         : { source: 'store' }),
                     }) : undefined}
-                  onSummarizeSelection={importedHistorySource === 'history' && spectate.bridge?.summarizeSelection ? summarizeImportedSelection : undefined}
+                  onSummarizeSelection={!desktop && importedHistorySource === 'history' && spectate.bridge?.summarizeSelection ? summarizeImportedSelection : undefined}
                 />
               ) : (
                 <ReplayComparisonView
@@ -1860,5 +1637,6 @@ export const App: React.FC<AppProps> = ({
         <SpectateHook controller={spectate} hideBanner={primaryReplay || Boolean(activeRun?.isLive)} />
       )}
     </div>
+    </LocalAiContext.Provider>
   );
 };

@@ -5,8 +5,9 @@ import {
   activityTotals, changeKind, implementationActivity, lineChanges, type ActivityEvent, type ActivityGroup,
 } from '../../replay/implementationActivity';
 import { promptTitle } from '../../replay/promptTitle';
+import { recordedActivityContext } from '../../replay/selectionContext';
 import {
-  fileEvidence, indexReviewChanges, type CodeRange, type CodeSelectionResponse, type FileEvidence,
+  fileEvidence, indexReviewChanges, type CodeRange, type CodeSelectionResponse, type ContextQuestionResponse, type FileEvidence,
 } from '../../replay/reviewEvidence';
 import type { TimelineEntry } from '../../replay/types';
 import { HistoricalEditor, type EditorMode } from './HistoricalEditor';
@@ -28,7 +29,8 @@ type Props = {
   onInspect?: () => void;
   onOverview?: () => void;
   loadFile?: (sequence: number, path: string) => Promise<FileEvidence>;
-  explainSelection?: (range: CodeRange) => Promise<CodeSelectionResponse>;
+  explainSelection?: (range: CodeRange, requestId?: string) => Promise<CodeSelectionResponse>;
+  prepareQuestion?: (range: CodeRange) => Promise<ContextQuestionResponse>;
   onExplain?: (sequence: number) => void;
   checkpointExplanation?: { sequence: number; text?: string; loading: boolean };
   pagination?: ReactNode;
@@ -111,7 +113,7 @@ function GroupRow({ group, onSelect }: { group: ActivityGroup; onSelect: () => v
 
 export function ImplementationReview({
   adapter, entries, prompt, status, elapsed, partial, projectObservations, promptPreview, includePrompts, requestedEvent, onInspect, onOverview,
-  loadFile, explainSelection, onExplain, checkpointExplanation, pagination, controls,
+  loadFile, explainSelection, prepareQuestion, onExplain, checkpointExplanation, pagination, controls,
 }: Props) {
   const groups = useMemo(() =>
     implementationActivity(entries, (sequence) => adapter.getRecordForSequence(sequence), adapter.getTranscriptSpans(), includePrompts),
@@ -293,7 +295,12 @@ export function ImplementationReview({
                     mode={editorMode} onModeChange={setEditorMode}
                     versionLabel={`Recorded at ${eventTime(active)}`}
                     onExplain={onExplain ? () => onExplain(sequence) : undefined}
-                    explainSelection={explainSelection} />
+                    explainSelection={explainSelection} prepareQuestion={prepareQuestion}
+                    activityContext={recordedActivityContext(active, {
+                      text: prompt?.promptText ?? null,
+                      record: prompt ? adapter.getRecordForSequence(prompt.startSequence) : null,
+                      preview: promptPreview,
+                    }, groups, matchingRevisions)} />
                 : <div className="review-empty">{key ? loaded?.key === key ? 'Recorded source is unavailable.' : 'Loading recorded source…'
                   : 'Select a changed file to inspect the recorded code.'}</div>}
             </div>

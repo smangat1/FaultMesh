@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from faultmesh.inference.backends import BackendResult, LlamaCppServerBackend
-from faultmesh.replay import code_understanding
+from faultmesh.replay import code_understanding, models
 from faultmesh.replay.code_understanding import (
     CodeSelection,
     SelectionUnavailable,
     code_evidence,
+    contextual_question,
     explain_code,
+    explanation_prompt,
     generate_explanation,
 )
+from faultmesh.replay.history_import import import_history_session
 from faultmesh.replay.llama_server import LlamaServerStatus
 from faultmesh.replay.model_manager import ModelSettings, save_model_settings
 from faultmesh.replay.store import ReplayStore
@@ -161,8 +165,12 @@ def test_cache_keys_include_exact_side_range_and_revision(
     monkeypatch.setattr(code_understanding, "LlamaServer", Server)
     monkeypatch.setattr(code_understanding, "LlamaCppServerBackend", Backend)
     cache = tmp_path / "cache"
-    assert not explain_code(req, root, settings, cache).cached
-    assert explain_code(req, root, settings, cache).cached
+    stages: list[str] = []
+    assert not explain_code(req, root, settings, cache, progress=stages.append).cached
+    assert stages == ["preparing", "starting", "generating"]
+    stages.clear()
+    assert explain_code(req, root, settings, cache, progress=stages.append).cached
+    assert stages == ["preparing"]
     assert launches == 1
     left = req.model_copy(update={"side": "before", "sha256": digest(before)})
     assert not explain_code(left, root, settings, cache).cached
@@ -190,3 +198,89 @@ def test_unhelpful_objective_echo_is_an_explicit_fallback() -> None:
         generate_explanation(packet, Echo())
     with pytest.raises(ValueError, match="loopback"):
         LlamaCppServerBackend("http://127.0.0.1:8000@example.test/", direct_loopback=True)
+
+
+def test_history_patch_explains_exact_excerpt_without_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex = tmp_path / "codex"
+    sessions = codex / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex))
+    fixture = Path(__file__).parents[1] / "fixtures/replay/codex_history/normal.jsonl"
+    patch = "@@ -1 +1 @@\r\n-VALUE = 0\r\n+VALUE = '🚀'\r\n"
+    rows = [json.loads(line) for line in fixture.read_text().splitlines()]
+    change = next(row["payload"]["item"] for row in rows if (
+        row.get("payload", {}).get("item", {}).get("type") == "FileChange"
+    ))
+    entry = next(iter(change["changes"].values()))
+    entry["unified_diff"] = patch
+    (sessions / "normal.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+    exported = import_history_session("synthetic-session-normal", tool="codex")
+    record = next(record for record in exported.records if record.edit_patch)
+    source = next(
+        file for timeline in exported.timeline if timeline.sequence == record.sequence
+        for file in timeline.changed_files if file.path == "value.py"
+    )
+    assert source.file_state == "unknown"
+    assert source.unified_diff is not None
+    assert not exported.content_base64_by_sha256
+    req = CodeSelection(
+        source="history", recording=exported.session.id, tool="codex", sequence=record.sequence,
+        path=source.path, side="patch", sha256=digest(source.unified_diff.encode()),
+        start_line=3, start_column=11, end_line=3, end_column=13,
+    )
+    packet = code_evidence(req, tmp_path / "nonexistent-store")
+    assert packet["selected"] == "🚀"
+    assert packet["comparison"] is None
+    assert packet["patch_selection"] == {
+        "kind": "added", "lines_containing_selection": "+VALUE = '🚀'",
+    }
+    assert "Recorded patch excerpt only" in explanation_prompt(packet)
+    prompt = next(item for item in exported.records if item.prompt_text)
+    question = contextual_question(
+        req.model_copy(update={"prompt_sequence": prompt.sequence}), tmp_path
+    )
+    assert "Original user objective (prompt context)" in question
+    assert "Recorded hunk · added" in question
+    assert "+VALUE = '🚀'" in question
+    assert "File: value.py" in question
+    assert "Patch excerpts cover only" in question
+    assert "FM_CODEX" not in question
+    assert len(question.encode()) <= 6500
+    with pytest.raises(SelectionUnavailable, match="identity"):
+        code_evidence(req.model_copy(update={"sha256": digest(b"other patch")}), tmp_path)
+    with pytest.raises(SelectionUnavailable, match="patch is unavailable"):
+        code_evidence(req.model_copy(update={"path": "other/value.py"}), tmp_path)
+    with pytest.raises(SelectionUnavailable, match="Full recorded source"):
+        code_evidence(req.model_copy(update={"side": "after"}), tmp_path)
+
+
+def test_context_question_uses_only_recorded_comparison(tmp_path: Path) -> None:
+    root, req = capture(tmp_path, b"result = 1\n", b"result = 2\n")
+    with ReplayStore(root, existing_only=True) as store:
+        record = store.get_record(req.recording, req.sequence)
+        assert record.after_manifest_id
+        matched = models.StructuredTestEvidence(
+            id="matched", session_id=req.recording, observed_at=record.captured_at,
+            state=models.TestState.PASSED, suite_scope="bounded fixture",
+            source="structured_fixture", associated_manifest_id=record.after_manifest_id,
+            association=models.TestAssociation.CONTENT_IDENTITY, counts=models.TestCounts(passed=2),
+        )
+        store.add_test_evidence(matched)
+        store.add_test_evidence(matched.model_copy(update={
+            "id": "nearby", "state": models.TestState.FAILED,
+            "counts": models.TestCounts(failed=77),
+            "associated_manifest_id": None, "association": models.TestAssociation.NEARBY_UNVERIFIED,
+        }))
+    question = contextual_question(req.model_copy(update={"end_column": 11}), root)
+    assert "Selected historical code" in question
+    assert "result = 2" in question
+    assert "Corresponding recorded change · before" in question
+    assert "result = 1" in question
+    assert "Recorded test evidence (Matching recorded file state)" in question
+    assert "passed 2" in question
+    assert "failed 77" not in question
+    assert "CURRENT CHECKOUT" not in question
+    assert "No original objective was verified" in question

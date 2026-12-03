@@ -63,7 +63,20 @@
   color: var(--accent-strong);
   font-size: 11px;
 }
-.desktop-chrome-actions { flex-shrink: 0; }
+.desktop-chrome-actions { flex-shrink: 0; display: flex; align-items: center; gap: 6px; }
+.desktop-recording-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  min-height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(123, 206, 170, 0.35);
+  background: rgba(32, 56, 48, 0.55);
+  color: #bcebd7;
+  font-size: 11.5px;
+  font-weight: 550;
+}
 .desktop-icon, .desktop-action {
   display: inline-flex;
   align-items: center;
@@ -230,13 +243,46 @@
 .desktop-app .review-activity details[data-activity-kind='statement'] { border-left: 2px solid #85a6da; }
 .desktop-app .review-activity pre { font-family: var(--font-mono); font-size: 11px; }
 .review-document { position: relative; }
+.local-ai-setup {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  border: 0;
+  padding: 0;
+  width: min(510px, calc(100% - 32px));
+  height: fit-content;
+  max-height: calc(100% - 32px);
+  background: transparent;
+  color: var(--text-primary, #e5ebf5);
+}
+.local-ai-setup::backdrop { background: rgba(3, 5, 9, 0.72); }
+.local-ai-card {
+  padding: 22px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface, #151922);
+  font-size: 13px;
+}
+.local-ai-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.local-ai-heading h2 { font-size: 17px; font-weight: 650; }
+.local-ai-status {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-code, #1e1e1e);
+}
+.local-ai-status p { margin-top: 4px; color: var(--text-secondary); }
+.local-ai-model-name { margin-top: 10px; overflow-wrap: anywhere; color: var(--text-secondary); }
+.local-ai-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
+.local-ai-download { display: grid; gap: 8px; margin-top: 12px; }
+.local-ai-download progress { display: block; width: 100%; accent-color: var(--accent); }
 .review-selection-popover {
   position: absolute;
   z-index: 20;
   right: 14px;
   bottom: 14px;
   width: max-content;
-  max-width: min(440px, calc(100% - 24px));
+  max-width: min(480px, calc(100% - 16px));
   padding: 5px 6px 5px 11px;
   border: 1px solid rgba(191, 213, 252, 0.2);
   border-radius: 999px;
@@ -248,6 +294,7 @@
   font-size: 12px;
   animation: review-popover-in 120ms ease-out;
 }
+.review-document[data-selecting] .review-selection-popover { visibility: hidden; }
 .review-selection-popover[data-expanded='true'] {
   border-radius: 12px;
   padding: 7px 9px;
@@ -258,16 +305,16 @@
 }
 .review-popover-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
 }
 .review-popover-meta {
   font-size: 11px;
   font-weight: 550;
   color: var(--text-secondary, #aab7c8);
   padding-right: 4px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .review-popover-btn {
   display: inline-flex;
@@ -539,3 +586,34 @@
 .implementation-versions { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin-top: 8px; }
 .implementation-versions select { max-width: 100%; background: var(--bg-raised); color: var(--text-primary); }
 .implementation-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.review-selection-popover[data-expanded='true'] {
+  max-height: min(440px, calc(100% - 16px));
+  overflow-y: auto;
+}
+.review-selection-origin {
+  margin: 5px 3px 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.review-selection-context {
+  margin: 6px 3px 0;
+  border-top: 1px solid var(--border-subtle);
+  padding: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.review-selection-context summary { cursor: pointer; }
+.review-selection-context strong { display: block; margin-top: 6px; font-weight: 600; }
+.review-selection-context p { margin: 4px 0; }
+.review-selection-context pre {
+  white-space: pre-wrap;
+  max-height: 150px;
+  overflow: auto;
+  margin: 5px 0;
+  padding: 6px;
+  background: var(--bg-code);
+  font: 11px/1.45 var(--font-mono);
+  user-select: text;
+}
+.review-selection-context .review-question-preview { max-height: 190px; }
+.review-question-action { margin: 6px 3px 0; }

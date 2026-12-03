@@ -6,7 +6,7 @@ import type {
   V3UnresolvedReference,
 } from '../import';
 import type { ChangedFileView, ReplayRecord } from '../replay/types';
-import type { CodeSelectionRequest, CodeSelectionResponse, FileEvidence } from '../replay/reviewEvidence';
+import type { CodeExplanationStage, CodeSelectionRequest, CodeSelectionResponse, ContextQuestionResponse, FileEvidence } from '../replay/reviewEvidence';
 
 export type LivePromptAnchor = {
   id: string; sequence: number; thread: string | null; turn: string | null;
@@ -311,6 +311,7 @@ export interface SpectateBridge {
     source?: 'history' | 'replay_store',
   ): Promise<RevertPlan>;
   modelStatus?(): Promise<ReplayModelStatus>;
+  cancelModelDownload?(): Promise<boolean>;
   downloadModel?(modelId: string): Promise<{ started: boolean; reason?: string }>;
   chooseModel?(): Promise<{ selected: true; modelFilename: string } | null>;
   startNarration?(sessionId: string, tool: string): Promise<{ started: true }>;
@@ -321,7 +322,10 @@ export interface SpectateBridge {
     tool: string,
     sequence: number,
   ): Promise<{ step: unknown } | { superseded: true }>;
-  explainCode?(request: CodeSelectionRequest): Promise<CodeSelectionResponse>;
+  explainCode?(request: CodeSelectionRequest, requestId?: string): Promise<CodeSelectionResponse>;
+  contextQuestion?(request: CodeSelectionRequest): Promise<ContextQuestionResponse>;
+  cancelCodeExplanation?(requestId: string): Promise<boolean>;
+  onCodeExplanationProgress?(callback: (progress: { requestId: string; stage: CodeExplanationStage }) => void): () => void;
   summarizeSelection?(
     sessionId: string,
     tool: string,

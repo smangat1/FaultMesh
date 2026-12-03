@@ -1,7 +1,10 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createHash, webcrypto } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { ReplayAdapter } from '../adapter/replayAdapter';
 import { CodeReview } from '../components/replay/CodeReview';
+import { HistoricalEditor } from '../components/replay/HistoricalEditor';
+import type { ContextQuestionResponse } from '../replay/reviewEvidence';
 import { createSyntheticReplayExport } from '../fixtures/syntheticHistory';
 import { changeAtCheckpoint, fileEvidence, indexReviewChanges } from '../replay/reviewEvidence';
 import type { ChangedFileView, ReplayExportV2 } from '../replay/types';
@@ -120,16 +123,108 @@ describe('recorded file review', () => {
     expect(screen.getByText('Before')).toBeDefined();
     expect(screen.getByText('After')).toBeDefined();
 
-    const origGetSelection = window.getSelection;
-    window.getSelection = (() => ({ toString: () => '-old\n+new' })) as typeof window.getSelection;
+    const selection = window.getSelection()!;
+    const removed = splitPatch.querySelector('.review-deleted > span:last-child')!;
+    const added = splitPatch.querySelector('.review-added > span:last-child')!;
+    const range = document.createRange();
+    range.setStart(removed, 0);
+    range.setEnd(added, added.childNodes.length);
+    selection.addRange(range);
     try {
       fireEvent.mouseUp(splitPatch);
       const popover = screen.getByRole('region', { name: 'Review selection' });
-      expect(popover.textContent).toContain('Selected 2 patch lines');
+      expect(popover.textContent).toContain('Removed patch line');
+      expect(popover.textContent).toContain('Use Inline diff to explain a selection across split patch rows.');
       fireEvent.click(within(popover).getByRole('button', { name: 'Explain change checkpoint' }));
       expect(onExplain).toHaveBeenCalledWith(1);
     } finally {
-      window.getSelection = origGetSelection;
+      selection.removeAllRanges();
     }
   });
+
+  it.each(['Inline diff', 'Split diff'])('submits exact recorded patch coordinates in %s', async (mode) => {
+    const path = 'src/app.py';
+    const { exported, entries } = testRecording([changed(path, { file_state: 'unknown' })]);
+    const adapter = new ReplayAdapter({ ...exported, timeline: entries, manifests: [] }, 'synthetic_fixture');
+    const explainSelection = vi.fn(async () => ({
+      status: 'explained' as const, text: 'This adds the new line.', model: 'test model',
+      cached: false, input_tokens: null, output_tokens: null,
+    }));
+    vi.stubGlobal('crypto', webcrypto);
+    const selection = window.getSelection()!;
+    try {
+      render(<CodeReview adapter={adapter} entries={entries} prompt={null} sequence={1}
+        onSelectSequence={vi.fn()} onInteract={vi.fn()} explainSelection={explainSelection} />);
+      fireEvent.click(screen.getByRole('button', { name: mode }));
+      const split = mode === 'Split diff';
+      const patchView = screen.getByTestId(split ? 'review-split-patch' : 'review-patch');
+      const line = patchView.querySelector(split ? '.review-added [data-patch-line]' : '.review-added')!;
+      const range = document.createRange();
+      range.setStart(line.firstChild!, split ? 0 : 1);
+      range.setEnd(line, line.childNodes.length);
+      selection.addRange(range);
+      fireEvent.mouseUp(patchView);
+      const popover = screen.getByRole('region', { name: 'Review selection' });
+      fireEvent.click(within(popover).getByRole('button', { name: 'Explain patch selection' }));
+      await waitFor(() => expect(explainSelection).toHaveBeenCalledWith({
+        path, sequence: 1, side: 'patch',
+        start_line: 3, start_column: 2, end_line: 3, end_column: 5,
+        sha256: createHash('sha256').update(patch).digest('hex'),
+      }, expect.any(String)));
+      expect(await within(popover).findByText(/Local model interpretation · Recorded patch/)).toBeDefined();
+    } finally {
+      selection.removeAllRanges();
+      vi.unstubAllGlobals();
+    }
+  });
+
+
+  it('previews a question only on request, drops stale previews, and copies only on confirmation', async () => {
+    let resolveFirst: (value: ContextQuestionResponse) => void = () => {};
+    const first = new Promise<ContextQuestionResponse>((resolve) => { resolveFirst = resolve; });
+    const prepareQuestion = vi.fn()
+      .mockReturnValueOnce(first)
+      .mockResolvedValueOnce({ status: 'ready', question: 'Question about new' });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('crypto', webcrypto);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const selection = window.getSelection()!;
+    try {
+      render(<HistoricalEditor path="file.ts" sequence={2} prepareQuestion={prepareQuestion}
+        evidence={{ before: null, after: null, source: null, sourceLabel: 'Recorded source',
+          patch, changedAt: 2, renamedFrom: null }} />);
+      const patchView = screen.getByTestId('review-patch');
+      const highlight = (selector: string) => {
+        const range = document.createRange();
+        const node = patchView.querySelector(selector)!.firstChild!;
+        range.setStart(node, 1);
+        range.setEnd(node, 4);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        fireEvent.mouseUp(patchView);
+      };
+
+      highlight('.review-deleted');
+      expect(screen.getByText(/Removed · Before 1/)).toBeDefined();
+      expect(prepareQuestion).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Preview contextual question' }));
+      await waitFor(() => expect(prepareQuestion).toHaveBeenCalledTimes(1));
+      highlight('.review-added');
+      expect(screen.getByText(/Added · After 1/)).toBeDefined();
+      fireEvent.click(screen.getByRole('button', { name: 'Preview contextual question' }));
+      expect(await screen.findByText('Question about new')).toBeDefined();
+      resolveFirst({ status: 'ready', question: 'Stale question about old' });
+      await waitFor(() => expect(screen.queryByText('Stale question about old')).toBeNull());
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Copy contextual question' }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('Question about new'));
+    } finally {
+      selection.removeAllRanges();
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+      vi.unstubAllGlobals();
+    }
+  });
+
 });

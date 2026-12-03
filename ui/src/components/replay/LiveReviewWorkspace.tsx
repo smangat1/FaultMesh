@@ -204,7 +204,10 @@ export function LiveReviewWorkspace({ project, state, bridge, watching, statusNo
       includePrompts={desktopTarget?.projectActivity}
       partial={partial} promptPreview={previewOnly} projectObservations onInspect={markFrozen}
       loadFile={loadFile}
-      explainSelection={bridge.explainCode && state.recording ? (range) => bridge.explainCode!({
+      explainSelection={bridge.explainCode && state.recording ? (range, requestId) => bridge.explainCode!({
+        ...range, source: 'store', recording: state.recording!, prompt_sequence: anchor?.sequence ?? null,
+      }, requestId) : undefined}
+      prepareQuestion={bridge.contextQuestion && state.recording ? (range) => bridge.contextQuestion!({
         ...range, source: 'store', recording: state.recording!, prompt_sequence: anchor?.sequence ?? null,
       }) : undefined}
       pagination={<div className="implementation-pages">

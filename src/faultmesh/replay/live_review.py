@@ -60,6 +60,12 @@ def live_changes(
     return changes
 
 
+def recorded_file_patch(record: ReplayRecord, path: str, *, git_prefixes: bool) -> str | None:
+    operations = parse_recorded_patch(record.edit_patch or "", git_prefixes=git_prefixes)
+    operation = next((op for op in operations if path in (op.path, op.move_to)), None)
+    return operation.patch if operation and operation.patch else None
+
+
 def live_file(store: ReplayStore, session_id: str, sequence: int, path: str) -> dict[str, object]:
     record = store.get_record(session_id, sequence)
     change = next((item for item in live_changes(store, record) if item.path == path), None)
@@ -86,14 +92,11 @@ def live_file(store: ReplayStore, session_id: str, sequence: int, path: str) -> 
         before = ""
     if change.change == "deleted" and before is not None:
         after = ""
-    patch = next(
-        (op.patch for op in parse_recorded_patch(record.edit_patch or "", git_prefixes=False)
-         if (op.move_to or op.path) == path),
-        None,
-    )
+    patch = recorded_file_patch(record, path, git_prefixes=False)
     deleting = change.change == "deleted"
     return {
         "before": before, "after": after, "source": before if deleting else after,
         "sourceLabel": "Recorded source before change" if deleting else "Recorded source",
         "patch": patch, "changedAt": sequence, "renamedFrom": change.renamed_from,
+        "sourceVerified": before is not None or after is not None,
     }

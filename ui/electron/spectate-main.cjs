@@ -31,12 +31,16 @@ const CHANNELS = Object.freeze({
   revertPlan: 'faultmesh:replay:revert-plan',
   modelStatus: 'faultmesh:replay:model-status',
   downloadModel: 'faultmesh:replay:download-model',
+  cancelModelDownload: 'faultmesh:replay:cancel-model-download',
   chooseModel: 'faultmesh:replay:choose-model',
   startNarration: 'faultmesh:replay:start-narration',
   cancelNarration: 'faultmesh:replay:cancel-narration',
   rerunNarration: 'faultmesh:replay:rerun-narration',
   explainStep: 'faultmesh:replay:explain-step',
   explainCode: 'faultmesh:replay:explain-code',
+  contextQuestion: 'faultmesh:replay:context-question',
+  cancelCode: 'faultmesh:replay:cancel-code',
+  codeProgress: 'faultmesh:replay:code-progress',
   summarizeSelection: 'faultmesh:replay:summarize-selection',
   narrationEvent: 'faultmesh:replay:narration-event',
 });
@@ -294,6 +298,7 @@ function attachSpectateBridge({
   spawn = spawnProcess,
   maxLineBytes = 1024 * 1024,
   terminationGraceMs = 750,
+  onDemandTimeoutMs = 90000,
   projectLinksPath = null,
   findExecutable = findExecutableOnPath,
   platform = process.platform,
@@ -306,8 +311,9 @@ function attachSpectateBridge({
   let disposed = false;
   let narrationChild = null;
   let downloadChild = null;
-  let onDemandChild = null;
+  let activeOnDemand = null;
   let queuedOnDemand = null;
+  let pendingQuestion = null;
   let historyIndexChild = null;
   const liveReview = createLiveReview({
     spawn, command, runJsonCommand,
@@ -346,7 +352,7 @@ function attachSpectateBridge({
   }
 
   function sendNarrationEvent(record) {
-    if (!window.isDestroyed()) window.webContents.send(CHANNELS.narrationEvent, record);
+    if (!disposed && !window.isDestroyed()) window.webContents.send(CHANNELS.narrationEvent, record);
   }
 
   function validSessionId(sessionId) {
@@ -1191,7 +1197,7 @@ function attachSpectateBridge({
 
   ipcMain.handle(CHANNELS.modelStatus, async (event, ...args) => {
     assertTrusted(event, args);
-    const result = await runJsonCommand(['replay-model-status']);
+    const result = await runJsonCommand(['replay-model-status'], { timeoutMs: 5000 });
     if (!isPlainObject(result) || typeof result.ready !== 'boolean' || typeof result.message !== 'string') {
       throw new Error('invalid replay-model-status response');
     }
@@ -1207,7 +1213,7 @@ function attachSpectateBridge({
   ipcMain.handle(CHANNELS.chooseModel, async (event, ...args) => {
     assertTrusted(event, args);
     const result = await dialog.showOpenDialog(window, {
-      title: 'Choose a local GGUF narration model',
+      title: 'Choose a local GGUF model',
       filters: [{ name: 'GGUF model', extensions: ['gguf'] }],
       properties: ['openFile', 'dontAddToRecent'],
     });
@@ -1230,6 +1236,14 @@ function attachSpectateBridge({
     return { selected: true, modelFilename: path.basename(realModel) };
   });
 
+  const downloadErrors = new Map([
+    ['tls', 'FaultMesh could not verify the model host’s certificate. Check your system certificates or choose an existing GGUF.'],
+    ['http', 'The model host refused the download. Try again or choose an existing GGUF.'],
+    ['network', 'The model connection was interrupted. Choose Download again to resume.'],
+    ['incomplete', 'The download ended early. Choose Download again to resume.'],
+    ['storage', 'FaultMesh could not write the model. Check available space and permissions.'],
+    ['integrity', 'The download did not match the verified model. Try downloading it again.'],
+  ]);
   ipcMain.handle(CHANNELS.downloadModel, async (event, ...args) => {
     assertTrustedSender(event);
     if (args.length !== 1 || !['qwen2.5-3b-instruct-q4-k-m', 'qwen2.5-7b-instruct-q4-k-m'].includes(args[0])) {
@@ -1242,59 +1256,65 @@ function attachSpectateBridge({
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     downloadChild = active;
+    let terminalEvent = null;
+    const decoder = new StringDecoder('utf8');
     let buffer = '';
     active.stdout.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
+      if (terminalEvent) return;
+      buffer += decoder.write(chunk);
       if (Buffer.byteLength(buffer) > 1024 * 1024) {
+        terminalEvent = { event: 'error', message: 'Download output exceeded limit.' };
         active.kill('SIGTERM');
-        buffer = '';
-        sendNarrationEvent({ scope: 'download', event: 'error', message: 'Download output exceeded limit.' });
         return;
       }
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
       for (const line of lines) {
-        if (!line.trim()) continue;
+        if (!line.trim() || terminalEvent) continue;
         try {
           const parsed = JSON.parse(line);
-          if (!isPlainObject(parsed)) throw new Error('invalid download event');
-          if (
-            parsed.event === 'progress'
+          if (parsed.event === 'progress'
             && Number.isSafeInteger(parsed.downloaded_bytes)
-            && Number.isSafeInteger(parsed.total_bytes)
-          ) {
+            && Number.isSafeInteger(parsed.total_bytes)) {
             sendNarrationEvent({
-              scope: 'download',
-              event: 'progress',
-              downloaded_bytes: parsed.downloaded_bytes,
-              total_bytes: parsed.total_bytes,
+              scope: 'download', event: 'progress',
+              downloaded_bytes: parsed.downloaded_bytes, total_bytes: parsed.total_bytes,
             });
-          } else if (parsed.event === 'done' && typeof parsed.model_id === 'string') {
-            sendNarrationEvent({
-              scope: 'download',
-              event: 'done',
-              model_id: parsed.model_id,
-              artifacts: Number.isSafeInteger(parsed.artifacts) ? parsed.artifacts : 0,
-            });
+          } else if (parsed.event === 'done' && parsed.model_id === args[0]) {
+            terminalEvent = { event: 'done', model_id: parsed.model_id,
+              artifacts: Number.isSafeInteger(parsed.artifacts) ? parsed.artifacts : 0 };
           } else if (parsed.event === 'error') {
-            sendNarrationEvent({ scope: 'download', event: 'error', message: 'Local model download failed.' });
+            terminalEvent = { event: 'error',
+              message: downloadErrors.get(parsed.code) ?? 'The model download failed. Try again or choose an existing GGUF.',
+            };
           } else {
             throw new Error('invalid download event');
           }
-        } catch (_) {
+        } catch {
+          terminalEvent = { event: 'error', message: 'Invalid model download output.' };
           active.kill('SIGTERM');
-          sendNarrationEvent({ scope: 'download', event: 'error', message: 'Invalid model download output.' });
         }
       }
     });
-    active.once('close', () => {
-      if (downloadChild === active) downloadChild = null;
+    active.stderr.on('data', () => {});
+    active.once('error', () => {
+      terminalEvent = { event: 'error', message: 'The model download could not start.' };
     });
-    active.once('error', (error) => {
+    active.once('close', (code, signal) => {
       if (downloadChild === active) downloadChild = null;
-      sendNarrationEvent({ scope: 'download', event: 'error', message: 'Local model download failed.' });
+      if (terminalEvent?.event === 'done' && code !== 0) terminalEvent = null;
+      sendNarrationEvent({ scope: 'download', ...(terminalEvent ?? {
+        event: 'error',
+        message: signal === 'SIGTERM' ? 'Download cancelled. Choose Download to resume.'
+          : 'The model download stopped. Try again or choose a local model.',
+      }) });
     });
     return { started: true };
+  });
+
+  ipcMain.handle(CHANNELS.cancelModelDownload, (event, ...args) => {
+    assertTrusted(event, args);
+    return downloadChild?.kill('SIGTERM') ?? false;
   });
 
   function beginNarration(event, args, rerun) {
@@ -1303,7 +1323,7 @@ function attachSpectateBridge({
     const [sessionId, tool] = args;
     if (!validSessionId(sessionId)) throw new Error('invalid or unsafe sessionId');
     if (tool !== 'codex' && tool !== 'claude_code') throw new Error('unsupported narration tool');
-    if (narrationChild || onDemandChild) throw new Error('narration is already running');
+    if (narrationChild || activeOnDemand) throw new Error('narration is already running');
     const commandArgs = ['replay-narrate-session', sessionId, '--tool', tool];
     if (rerun) commandArgs.push('--rerun');
     try {
@@ -1465,107 +1485,172 @@ function attachSpectateBridge({
     const commandArgs = kind === 'explain'
       ? ['replay-explain-step', sessionId, String(start), '--tool', tool]
       : ['replay-summarize-selection', sessionId, String(start), String(end), '--tool', tool];
+    if (narrationChild) throw new Error('Another local explanation is running.');
     commandArgs.push(...linkedProjectArgs(sessionId));
     return enqueueOnDemand(commandArgs, kind);
   }
 
-  function enqueueOnDemand(commandArgs, kind) {
+  function reportStage(request, stage) {
+    if (request.id && request.stage !== stage && !disposed && !window.isDestroyed()) {
+      request.stage = stage;
+      window.webContents.send(CHANNELS.codeProgress, { requestId: request.id, stage });
+    }
+  }
+
+  function settleRequest(request, result) {
+    if (request.settled) return;
+    request.settled = true;
+    clearTimeout(request.timeout);
+    if (request.kind !== 'code' && result.message) request.reject(new Error(result.message));
+    else request.resolve(result);
+  }
+
+  function endRequest(request, status, message) {
+    if (queuedOnDemand === request) queuedOnDemand = null;
+    if (activeOnDemand === request) request.stop?.();
+    settleRequest(request, { status, message });
+  }
+
+  function enqueueOnDemand(commandArgs, kind, id) {
+    if (id && (activeOnDemand?.id === id || queuedOnDemand?.id === id)) {
+      throw new Error('duplicate explanation request');
+    }
     return new Promise((resolve, reject) => {
-      const request = { commandArgs, kind, resolve, reject };
-      if (onDemandChild) {
-        if (queuedOnDemand) queuedOnDemand.resolve({ superseded: true });
+      const request = { commandArgs, kind, id, resolve, reject, settled: false };
+      request.timeout = setTimeout(() => {
+        endRequest(request, 'timed_out', 'The local explanation timed out. Try again.');
+      }, onDemandTimeoutMs);
+      request.timeout.unref?.();
+      if (activeOnDemand) {
+        if (queuedOnDemand) settleRequest(queuedOnDemand, { superseded: true });
         queuedOnDemand = request;
-        return;
+        reportStage(request, 'queued');
+      } else {
+        startOnDemand(request);
       }
-      startOnDemand(request);
     });
   }
 
   function startOnDemand(request) {
-    let active;
+    const detached = platform !== 'win32';
+    let childProcess;
     try {
-      active = spawn(command, request.commandArgs, {
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      childProcess = spawn(command, request.commandArgs, {
+        shell: false, windowsHide: true, detached, stdio: ['ignore', 'pipe', 'pipe'],
       });
-    } catch (_) {
-      request.reject(new Error('local narration could not start'));
-      startQueuedOnDemand();
+    } catch {
+      settleRequest(request, { status: 'failed', message: 'The local explanation process could not start. Try again.' });
       return;
     }
-    onDemandChild = active;
-    let settled = false;
-    let closed = false;
-    const settle = (callback) => {
-      if (settled) return;
-      settled = true;
-      callback();
+    activeOnDemand = request;
+    reportStage(request, 'preparing');
+    let killTimer;
+    const forceStop = () => {
+      try {
+        if (detached && childProcess.pid) process.kill(-childProcess.pid, 'SIGKILL');
+        else childProcess.kill('SIGKILL');
+      } catch {
+        // The process group may already have exited.
+      }
     };
-    const finish = () => {
-      if (closed) return;
-      closed = true;
-      if (onDemandChild === active) onDemandChild = null;
-      startQueuedOnDemand();
+    request.stop = () => {
+      if (killTimer) return;
+      childProcess.kill('SIGTERM');
+      killTimer = setTimeout(forceStop, 7000);
+      killTimer.unref?.();
     };
     let output = '';
     let outputBytes = 0;
+    let stderr = '';
+    let result;
     const decoder = new StringDecoder('utf8');
-    active.stdout.on('data', (chunk) => {
-      output += decoder.write(chunk);
+    const consume = (line) => {
+      if (!line.trim()) return;
+      const parsed = JSON.parse(line);
+      if (request.kind === 'code' && parsed.event === 'progress'
+        && ['preparing', 'starting', 'generating'].includes(parsed.stage)) {
+        reportStage(request, parsed.stage);
+      } else if (parsed.event === 'result') {
+        result = parsed;
+      } else {
+        throw new Error('invalid explanation output');
+      }
+    };
+    const fail = (message) => endRequest(request, 'failed', message);
+    childProcess.stdout.on('data', (chunk) => {
+      if (request.settled) return;
       outputBytes += chunk.length;
       if (outputBytes > 8 * 1024 * 1024) {
-        active.kill('SIGTERM');
-        settle(() => request.reject(new Error('on-demand narration output exceeded limit')));
-      }
-    });
-    active.stderr.on('data', () => {});
-    active.once('error', () => {
-      settle(() => request.reject(new Error('local narration could not start')));
-      finish();
-    });
-    active.once('close', (code) => {
-      finish();
-      if (settled) return;
-      if (code !== 0) {
-        settle(() => request.reject(new Error('local narration stopped')));
+        fail('The local explanation returned too much output. Try a smaller selection.');
         return;
       }
+      output += decoder.write(chunk);
+      const lines = output.split('\n');
+      output = lines.pop() || '';
       try {
-        const lines = (output + decoder.end()).split('\n').filter((line) => line.trim());
-        const parsed = JSON.parse(lines.at(-1) || '{}');
-        if (!isPlainObject(parsed) || parsed.event !== 'result') {
-          throw new Error('invalid on-demand narration output');
+        for (const line of lines) consume(line);
+      } catch {
+        fail('The explanation process returned an invalid response. Retry the request.');
+      }
+    });
+    childProcess.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.subarray(0, 4096 - stderr.length).toString('utf8');
+    });
+    childProcess.once('error', () => {
+      settleRequest(request, { status: 'failed', message: 'The local explanation process could not start. Try again.' });
+    });
+    childProcess.once('close', (code) => {
+      clearTimeout(killTimer);
+      if ((killTimer || code !== 0) && detached && childProcess.pid) forceStop();
+      if (!request.settled) {
+        try {
+          if (code !== 0) {
+            let message = 'The local explanation process stopped unexpectedly. Retry or check Local AI setup.';
+            if (/permission denied|EACCES/i.test(stderr)) message = 'The model or inference engine could not be accessed. Check Local AI setup and file permissions.';
+            else if (/out of memory|cannot allocate|failed to allocate/i.test(stderr)) message = 'The local model ran out of memory. Close other applications or choose a smaller model.';
+            settleRequest(request, { status: 'failed', message });
+          } else {
+            consume(output + decoder.end());
+            if (request.kind === 'explain' && isPlainObject(result?.step)) {
+              settleRequest(request, { step: result.step });
+            } else if (request.kind === 'selection' && isPlainObject(result?.summary)) {
+              settleRequest(request, { summary: result.summary });
+            } else if (request.kind === 'code' && isPlainObject(result?.code)
+              && (result.code.status === 'explained' && typeof result.code.text === 'string'
+                || ['unavailable', 'failed', 'timed_out'].includes(result.code.status) && typeof result.code.message === 'string')) {
+              settleRequest(request, result.code);
+            } else throw new Error('invalid explanation result');
+          }
+        } catch {
+          settleRequest(request, { status: 'failed', message: 'The explanation process returned an invalid response. Retry the request.' });
         }
-        if (request.kind === 'explain' && isPlainObject(parsed.step)) {
-          settle(() => request.resolve({ step: parsed.step }));
-        } else if (request.kind === 'selection' && isPlainObject(parsed.summary)) {
-          settle(() => request.resolve({ summary: parsed.summary }));
-        } else if (request.kind === 'code' && isPlainObject(parsed.code)
-          && (parsed.code.status === 'explained' && typeof parsed.code.text === 'string'
-            || parsed.code.status === 'unavailable' && typeof parsed.code.message === 'string')) {
-          settle(() => request.resolve(parsed.code));
-        } else throw new Error('invalid on-demand narration result');
-      } catch (error) {
-        settle(() => request.reject(error));
+      }
+      activeOnDemand = null;
+      if (!disposed && queuedOnDemand) {
+        const next = queuedOnDemand;
+        queuedOnDemand = null;
+        startOnDemand(next);
       }
     });
   }
 
-  function startQueuedOnDemand() {
-    if (disposed || onDemandChild || !queuedOnDemand) return;
-    const next = queuedOnDemand;
-    queuedOnDemand = null;
-    startOnDemand(next);
-  }
+  const validRequestId = (id) => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
+  ipcMain.handle(CHANNELS.cancelCode, (event, ...args) => {
+    assertTrustedSender(event);
+    if (args.length !== 1 || !validRequestId(args[0])) throw new Error('invalid explanation request ID');
+    const request = activeOnDemand?.id === args[0] ? activeOnDemand : queuedOnDemand;
+    if (!request || request.id !== args[0] || request.settled) return false;
+    reportStage(request, 'cancelling');
+    endRequest(request, 'cancelled', 'Local explanation cancelled.');
+    return true;
+  });
 
   ipcMain.handle(CHANNELS.explainStep, async (event, ...args) => (
     runOnDemand(event, args, 'explain')
   ));
-  ipcMain.handle(CHANNELS.explainCode, async (event, ...args) => {
+  function selectionMetadata(event, request) {
     assertTrustedSender(event);
-    const [request] = args;
-    if (args.length !== 1 || !isPlainObject(request)) throw new Error('invalid code selection');
+    if (!isPlainObject(request)) throw new Error('invalid code selection');
     const { recording, source, tool, sequence, prompt_sequence, path: file,
       side, sha256, start_line, start_column, end_line, end_column } = request;
     if (!validSessionId(recording) || !Number.isSafeInteger(sequence) || sequence < 1
@@ -1573,7 +1658,7 @@ function attachSpectateBridge({
         || prompt_sequence < 1 || prompt_sequence > sequence))
       || typeof file !== 'string' || file.length > 1024 || /[\\:\u0000-\u001f]/.test(file)
       || file.split('/').some((part) => !part || part === '.' || part === '..')
-      || !['before', 'after'].includes(side) || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+      || !['before', 'after', 'patch'].includes(side) || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
       || ![start_line, start_column, end_line, end_column].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 1048577)
       || end_line < start_line || end_line === start_line && end_column <= start_column
       || (source === 'history' ? !['codex', 'claude_code'].includes(tool)
@@ -1588,8 +1673,42 @@ function attachSpectateBridge({
     const metadata = JSON.stringify({ recording, source, tool, sequence, prompt_sequence, path: file,
       side, sha256, start_line, start_column, end_line, end_column });
     if (Buffer.byteLength(metadata) > 8192) throw new Error('code selection exceeds metadata limit');
+    return metadata;
+  }
+
+  ipcMain.handle(CHANNELS.explainCode, async (event, ...args) => {
+    const [request, id] = args;
+    if (!(args.length === 1 || args.length === 2 && validRequestId(id))) {
+      throw new Error('invalid code selection');
+    }
+    const metadata = selectionMetadata(event, request);
     if (narrationChild) return { status: 'unavailable', message: 'Another local explanation is running.' };
-    return enqueueOnDemand(['replay-explain-code', '--', metadata], 'code');
+    return enqueueOnDemand(['replay-explain-code', ...(id ? ['--progress'] : []), '--', metadata], 'code', id);
+  });
+  ipcMain.handle(CHANNELS.contextQuestion, async (event, ...args) => {
+    if (args.length !== 1) throw new Error('invalid code selection');
+    const metadata = selectionMetadata(event, args[0]);
+    pendingQuestion?.abort();
+    const operation = new AbortController();
+    pendingQuestion = operation;
+    try {
+      const result = await runJsonCommand(['replay-context-question', '--', metadata], {
+        timeoutMs: 15000, maxBytes: 16384, signal: operation.signal,
+      });
+      if (result?.status === 'ready' && typeof result.question === 'string'
+        && Buffer.byteLength(result.question) <= 6500) {
+        return { status: 'ready', question: result.question };
+      }
+      if (result?.status === 'unavailable' && typeof result.message === 'string'
+        && result.message.length <= 240) {
+        return { status: 'unavailable', message: result.message };
+      }
+    } catch {
+      // Keep command diagnostics and source paths out of the renderer.
+    } finally {
+      if (pendingQuestion === operation) pendingQuestion = null;
+    }
+    return { status: 'unavailable', message: 'The question could not be prepared. Try again.' };
   });
   ipcMain.handle(CHANNELS.summarizeSelection, async (event, ...args) => (
     runOnDemand(event, args, 'selection')
@@ -1599,18 +1718,19 @@ function attachSpectateBridge({
     channels: CHANNELS,
     dispose(reason = 'bridge_disposed', immediate = true) {
       if (disposed) return;
+      disposed = true;
       const active = child;
       if (active) void terminate(active, reason, immediate);
       if (narrationChild) narrationChild.kill('SIGTERM');
       if (downloadChild) downloadChild.kill('SIGTERM');
-      if (onDemandChild) onDemandChild.kill('SIGTERM');
+      if (activeOnDemand) endRequest(activeOnDemand, 'cancelled', 'Local explanation cancelled.');
+      pendingQuestion?.abort();
       if (historyIndexChild) historyIndexChild.kill('SIGTERM');
       liveReview.dispose();
       savedReview.dispose();
-      if (queuedOnDemand) queuedOnDemand.resolve({ superseded: true });
+      if (queuedOnDemand) settleRequest(queuedOnDemand, { superseded: true });
       narrationChild = null;
       downloadChild = null;
-      onDemandChild = null;
       queuedOnDemand = null;
       historyIndexChild = null;
       ipcMain.removeHandler(CHANNELS.choose);
@@ -1630,14 +1750,16 @@ function attachSpectateBridge({
       ipcMain.removeHandler(CHANNELS.revertPlan);
       ipcMain.removeHandler(CHANNELS.modelStatus);
       ipcMain.removeHandler(CHANNELS.downloadModel);
+      ipcMain.removeHandler(CHANNELS.cancelModelDownload);
+      ipcMain.removeHandler(CHANNELS.cancelCode);
       ipcMain.removeHandler(CHANNELS.chooseModel);
       ipcMain.removeHandler(CHANNELS.startNarration);
       ipcMain.removeHandler(CHANNELS.cancelNarration);
       ipcMain.removeHandler(CHANNELS.rerunNarration);
       ipcMain.removeHandler(CHANNELS.explainStep);
       ipcMain.removeHandler(CHANNELS.explainCode);
+      ipcMain.removeHandler(CHANNELS.contextQuestion);
       ipcMain.removeHandler(CHANNELS.summarizeSelection);
-      disposed = true;
     },
   };
 }

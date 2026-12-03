@@ -8,7 +8,7 @@ import { ReplayTimelineBar } from './ReplayTimelineBar';
 import { ReplayMiniMapDock } from './ReplayMiniMapDock';
 import { CodeReview } from './CodeReview';
 import { ImplementationReview } from './ImplementationReview';
-import type { CodeRange, CodeSelectionResponse } from '../../replay/reviewEvidence';
+import type { CodeRange, CodeSelectionResponse, ContextQuestionResponse } from '../../replay/reviewEvidence';
 import type { TimeModelOptions } from '../../replay/timeModel';
 import { formatClockTime, formatRecordedAt } from '../../replay/timeModel';
 import { plainReplayStepLabel } from '../../replay/stepLabel';
@@ -137,7 +137,8 @@ export interface ReplayWorkspaceProps {
   onCancelNarration?: () => void;
   onRerunNarration?: () => void;
   onExplainStep?: (sequence: number) => Promise<StepNarration | null>;
-  onExplainCode?: (range: CodeRange, promptSequence: number | null) => Promise<CodeSelectionResponse>;
+  onContextQuestion?: (range: CodeRange, promptSequence: number | null) => Promise<ContextQuestionResponse>;
+  onExplainCode?: (range: CodeRange, promptSequence: number | null, requestId?: string) => Promise<CodeSelectionResponse>;
   onSummarizeSelection?: (start: number, end: number) => Promise<SelectionSummary | null>;
 }
 
@@ -178,7 +179,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
   onCancelNarration,
   onRerunNarration,
   onExplainStep,
-  onExplainCode,
+  onExplainCode, onContextQuestion,
   onSummarizeSelection,
 }) => {
   const primaryReview = desktopNavigation || Boolean(onBackToSession);
@@ -872,13 +873,11 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
       requestedEvent={event}
       onOverview={() => setRequestedEvent(undefined)}
       onInspect={pausePlayback}
-      onExplain={onExplainStep && importedSessionId ? explain : undefined}
-      checkpointExplanation={{
-        sequence: currentSeq, text: narration?.explanation?.text ?? instantStepNote ?? undefined,
-        loading: explanationLoadingSequence === currentSeq,
-      }}
       explainSelection={onExplainCode
-        ? (range) => onExplainCode(range, records.find((record) => record?.prompt_text)?.sequence ?? null)
+        ? (range, requestId) => onExplainCode(range, records.find((record) => record?.prompt_text)?.sequence ?? null, requestId)
+        : undefined}
+      prepareQuestion={onContextQuestion
+        ? (range) => onContextQuestion(range, records.find((record) => record?.prompt_text)?.sequence ?? null)
         : undefined}
       controls={<details className="implementation-playback">
         <summary>Replay controls</summary>
@@ -1354,7 +1353,7 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
           onInteract={pausePlayback}
           onExplain={onExplainStep && importedSessionId ? explain : undefined}
           explainSelection={onExplainCode
-            ? (range) => onExplainCode(range, promptRangeTimeline.map(({ sequence }) => adapter.getRecordForSequence(sequence)).find((record) => record?.prompt_text)?.sequence ?? null)
+            ? (range, requestId) => onExplainCode(range, promptRangeTimeline.map(({ sequence }) => adapter.getRecordForSequence(sequence)).find((record) => record?.prompt_text)?.sequence ?? null, requestId)
             : undefined}
         >
           {(importedSessionId || narration || promptInterpretation) && (

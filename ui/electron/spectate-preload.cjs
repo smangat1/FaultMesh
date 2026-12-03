@@ -22,12 +22,16 @@ const CHANNELS = Object.freeze({
   revertPlan: 'faultmesh:replay:revert-plan',
   modelStatus: 'faultmesh:replay:model-status',
   downloadModel: 'faultmesh:replay:download-model',
+  cancelModelDownload: 'faultmesh:replay:cancel-model-download',
   chooseModel: 'faultmesh:replay:choose-model',
   startNarration: 'faultmesh:replay:start-narration',
   cancelNarration: 'faultmesh:replay:cancel-narration',
   rerunNarration: 'faultmesh:replay:rerun-narration',
   explainStep: 'faultmesh:replay:explain-step',
   explainCode: 'faultmesh:replay:explain-code',
+  contextQuestion: 'faultmesh:replay:context-question',
+  cancelCode: 'faultmesh:replay:cancel-code',
+  codeProgress: 'faultmesh:replay:code-progress',
   summarizeSelection: 'faultmesh:replay:summarize-selection',
   narrationEvent: 'faultmesh:replay:narration-event',
 });
@@ -79,6 +83,7 @@ contextBridge.exposeInMainWorld('faultmeshSpectate', Object.freeze({
   ),
   modelStatus: () => ipcRenderer.invoke(CHANNELS.modelStatus),
   downloadModel: (modelId) => ipcRenderer.invoke(CHANNELS.downloadModel, modelId),
+  cancelModelDownload: () => ipcRenderer.invoke(CHANNELS.cancelModelDownload),
   chooseModel: () => ipcRenderer.invoke(CHANNELS.chooseModel),
   startNarration: (sessionId, tool) => ipcRenderer.invoke(
     CHANNELS.startNarration,
@@ -97,7 +102,17 @@ contextBridge.exposeInMainWorld('faultmeshSpectate', Object.freeze({
     tool,
     sequence,
   ),
-  explainCode: (selection) => ipcRenderer.invoke(CHANNELS.explainCode, selection),
+  explainCode: (selection, requestId) => ipcRenderer.invoke(
+    CHANNELS.explainCode, selection, ...(requestId === undefined ? [] : [requestId]),
+  ),
+  contextQuestion: (selection) => ipcRenderer.invoke(CHANNELS.contextQuestion, selection),
+  cancelCodeExplanation: (requestId) => ipcRenderer.invoke(CHANNELS.cancelCode, requestId),
+  onCodeExplanationProgress: (callback) => {
+    if (typeof callback !== 'function') throw new TypeError('code explanation callback must be a function');
+    const listener = (_event, record) => callback(record);
+    ipcRenderer.on(CHANNELS.codeProgress, listener);
+    return () => ipcRenderer.removeListener(CHANNELS.codeProgress, listener);
+  },
   summarizeSelection: (sessionId, tool, start, end) => ipcRenderer.invoke(
     CHANNELS.summarizeSelection,
     sessionId,

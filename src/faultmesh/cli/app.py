@@ -37,7 +37,12 @@ from faultmesh.project_runner.replay import open_run_store
 from faultmesh.replay.adapter import capture_hook_event
 from faultmesh.replay.chapters import ChapterProposalBatch
 from faultmesh.replay.claims import ClaimBatch
-from faultmesh.replay.code_understanding import CodeSelection, SelectionUnavailable, explain_code
+from faultmesh.replay.code_understanding import (
+    CodeSelection,
+    SelectionUnavailable,
+    contextual_question,
+    explain_code,
+)
 from faultmesh.replay.codex_live import CodexFollower
 from faultmesh.replay.evaluation import EvaluationInput, EvaluationReport, evaluate_file
 from faultmesh.replay.history_discovery import (
@@ -59,6 +64,7 @@ from faultmesh.replay.model_manager import (
     default_model_dir,
     download_model,
     load_model_settings,
+    model_download_error,
     model_status,
     save_model_settings,
 )
@@ -1149,10 +1155,14 @@ def replay_model_status(
     """Report local narration readiness as fixed-shape JSON."""
     try:
         status = model_status(load_model_settings(settings_file))
-    except Exception as exc:
+    except (OSError, ValueError):
         typer.echo(
             json.dumps(
-                {"ready": False, "status": "setup_required", "message": str(exc)[:500]},
+                {
+                    "ready": False,
+                    "status": "check_failed",
+                    "message": "Local AI settings could not be read.",
+                },
                 sort_keys=True,
             )
         )
@@ -1238,7 +1248,8 @@ def replay_model_download(
         )
         save_model_settings(saved, settings_file)
     except Exception as exc:
-        typer.echo(json.dumps({"event": "error", "message": str(exc)[:500]}, sort_keys=True))
+        code, message = model_download_error(exc)
+        typer.echo(json.dumps({"event": "error", "code": code, "message": message}, sort_keys=True))
         raise typer.Exit(code=2) from exc
     typer.echo(
         json.dumps(
@@ -1496,6 +1507,7 @@ def replay_explain_code(
     store: Annotated[Path | None, typer.Option(file_okay=False, resolve_path=True)] = None,
     settings_file: Annotated[Path | None, typer.Option(dir_okay=False, resolve_path=True)] = None,
     cache_dir: Annotated[Path | None, typer.Option(file_okay=False, resolve_path=True)] = None,
+    progress: Annotated[bool, typer.Option(help="Stream observable explanation stages.")] = False,
 ) -> None:
     """Explain one exact selection from captured historical bytes."""
     try:
@@ -1505,14 +1517,60 @@ def replay_explain_code(
     except ValueError:
         typer.echo(json.dumps({"event": "error", "message": "Invalid recorded code selection."}))
         raise typer.Exit(code=2) from None
+
+    def report(stage: str) -> None:
+        typer.echo(json.dumps({"event": "progress", "stage": stage}))
+
     try:
-        explanation = explain_code(selection, _replay_store_path(store), settings_file, cache_dir)
+        explanation = explain_code(
+            selection,
+            _replay_store_path(store),
+            settings_file,
+            cache_dir,
+            progress=report if progress else None,
+        )
         answer: dict[str, object] = {"status": "explained", **explanation.model_dump(mode="json")}
     except SelectionUnavailable as exc:
         answer = {"status": "unavailable", "message": str(exc)}
-    except (RuntimeError, ReplayStoreError, sqlite3.Error, OSError, ValueError):
-        answer = {"status": "unavailable", "message": "Local explanation is unavailable."}
+        if exc.refresh_model_status:
+            answer["refresh_model_status"] = True
+    except (RuntimeError, sqlite3.Error, OSError, ValueError) as exc:
+        cause = exc.__cause__
+        timed_out = isinstance(exc, TimeoutError) or isinstance(cause, TimeoutError) or isinstance(
+            getattr(cause, "reason", None), TimeoutError
+        )
+        answer = {
+            "status": "timed_out" if timed_out else "failed",
+            "message": (
+                "The local model did not respond in time. Try again."
+                if timed_out
+                else "The local explanation failed. Check the model and try again."
+            ),
+        }
     typer.echo(json.dumps({"event": "result", "code": answer}, ensure_ascii=False))
+
+
+@app.command("replay-context-question")
+def replay_context_question(
+    selection_json: Annotated[str, typer.Argument(help="Recorded selection coordinates as JSON.")],
+    store: Annotated[Path | None, typer.Option(file_okay=False, resolve_path=True)] = None,
+) -> None:
+    """Produce a local question preview without starting inference."""
+    try:
+        if len(selection_json.encode("utf-8")) > 8192:
+            raise ValueError("invalid selection size")
+        selection = CodeSelection.model_validate_json(selection_json)
+        result = {
+            "status": "ready",
+            "question": contextual_question(selection, _replay_store_path(store)),
+        }
+    except SelectionUnavailable as exc:
+        result = {"status": "unavailable", "message": str(exc)}
+    except (RuntimeError, ValueError, sqlite3.Error, OSError):
+        result = {
+            "status": "unavailable", "message": "The recorded selection could not be verified.",
+        }
+    typer.echo(json.dumps(result, ensure_ascii=False))
 
 
 @app.command("replay-summarize-selection")

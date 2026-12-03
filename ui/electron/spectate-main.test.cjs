@@ -222,6 +222,7 @@ function harness(options = {}) {
     projectLinksPath: path.join(root, 'replay-project-links.json'),
     findExecutable: options.findExecutable || (() => '/fixed/code'),
     platform: options.platform || 'darwin',
+    onDemandTimeoutMs: options.onDemandTimeoutMs,
   });
   return { ipcMain, sent, root, window, event, children, spawns, bridge };
 }
@@ -255,12 +256,15 @@ test('IPC keeps paths in main and spawns fixed command arguments', async (contex
       CHANNELS.revertPlan,
       CHANNELS.modelStatus,
       CHANNELS.downloadModel,
+      CHANNELS.cancelModelDownload,
       CHANNELS.chooseModel,
       CHANNELS.startNarration,
       CHANNELS.cancelNarration,
       CHANNELS.rerunNarration,
       CHANNELS.explainStep,
       CHANNELS.explainCode,
+      CHANNELS.contextQuestion,
+      CHANNELS.cancelCode,
       CHANNELS.summarizeSelection,
     ])
   );
@@ -782,6 +786,25 @@ test('downloadModel validates the registry id, streams progress, and cleans up o
   assert.deepEqual(child.kills, ['SIGTERM']);
 });
 
+test('download failure identifies TLS without exposing subprocess details', async (context) => {
+  const value = harness();
+  context.after(() => {
+    value.bridge.dispose();
+    fs.rmSync(value.root, { recursive: true, force: true });
+  });
+  const download = value.ipcMain.handlers.get(CHANNELS.downloadModel);
+  await download(value.event, 'qwen2.5-3b-instruct-q4-k-m');
+  const child = value.children.at(-1);
+  child.stdout.emit('data', Buffer.from('{"event":"error","code":"tls","message":"private URL"}\n'));
+  child.emit('close', 2, null);
+  const [channel, result] = value.sent.at(-1);
+  assert.equal(channel, CHANNELS.narrationEvent);
+  assert.equal(result.event, 'error');
+  assert.match(result.message, /certificate/);
+  assert.doesNotMatch(result.message, /private/);
+  assert.deepEqual(await download(value.event, 'qwen2.5-3b-instruct-q4-k-m'), { started: true });
+});
+
 test('startNarration and rerunNarration use fixed argv and reject unsafe input', async (context) => {
   const value = harness();
   context.after(() => {
@@ -962,4 +985,92 @@ test('importSession applies a persisted project link without exposing the path t
   const result = await imported;
   assert.equal('path' in result, false);
   assert.equal(JSON.parse(result.text).schema_version, 'replay-export-1.1');
+});
+
+test('selected-code progress, cancellation, timeout, and recovery retain request identity', async (context) => {
+  const value = harness({ onDemandTimeoutMs: 100 });
+  context.after(() => {
+    value.bridge.dispose();
+    fs.rmSync(value.root, { recursive: true, force: true });
+  });
+  const importSession = value.ipcMain.handlers.get(CHANNELS.importSession);
+  const imported = importSession(value.event, 'recording', 'codex', 'replay_store');
+  fs.writeFileSync(value.spawns.at(-1)[1][3], JSON.stringify({
+    schema_version: 'replay-export-1.0', session: { id: 'recording' }, records: [], timeline: [],
+  }));
+  value.children.at(-1).emit('close', 0, null);
+  await imported;
+
+  const explain = value.ipcMain.handlers.get(CHANNELS.explainCode);
+  const cancel = value.ipcMain.handlers.get(CHANNELS.cancelCode);
+  const selection = {
+    source: 'store', recording: 'recording', sequence: 3, prompt_sequence: null,
+    path: 'code.py', side: 'after', sha256: 'b'.repeat(64),
+    start_line: 1, end_line: 2, start_column: 3, end_column: 2,
+  };
+  const firstId = '1'.repeat(36);
+  const queuedId = '2'.repeat(36);
+  const first = explain(value.event, selection, firstId);
+  assert.deepEqual(value.spawns.at(-1)[1].slice(0, 3), ['replay-explain-code', '--progress', '--']);
+  const child = value.children.at(-1);
+  const queued = explain(value.event, selection, queuedId);
+  assert.equal(value.children.at(-1), child);
+  assert.deepEqual(value.sent.at(-1), [CHANNELS.codeProgress, { requestId: queuedId, stage: 'queued' }]);
+  child.stdout.emit('data', Buffer.from('{"event":"progress","stage":"start'));
+  child.stdout.emit('data', Buffer.from('ing"}\n'));
+  assert.deepEqual(value.sent.at(-1), [CHANNELS.codeProgress, { requestId: firstId, stage: 'starting' }]);
+  assert.equal(await cancel(value.event, firstId), true);
+  assert.equal((await first).status, 'cancelled');
+  assert.deepEqual(child.kills, ['SIGTERM']);
+  assert.notEqual(value.children.at(-1), child);
+  const hold = setTimeout(() => {}, 500);
+  try {
+    assert.equal((await queued).status, 'timed_out');
+  } finally {
+    clearTimeout(hold);
+  }
+  assert.equal(await cancel(value.event, queuedId), false);
+
+  const failed = explain(value.event, selection, '3'.repeat(36));
+  const failedChild = value.children.at(-1);
+  failedChild.stderr.emit('data', Buffer.from('Permission denied: /private/model or secret contents'));
+  failedChild.emit('close', 1, null);
+  const failure = await failed;
+  assert.equal(failure.status, 'failed');
+  assert.match(failure.message, /file permissions/);
+  assert.doesNotMatch(failure.message, /private|secret/);
+
+  const retry = explain(value.event, selection, '4'.repeat(36));
+  const retryChild = value.children.at(-1);
+  retryChild.stdout.emit('data', Buffer.from('{"event":"result","code":{"status":"explained","text":"controlled test result"}}\n'));
+  retryChild.emit('close', 0, null);
+  assert.equal((await retry).status, 'explained');
+});
+
+test('context questions use the approved recording and a model-free command', async (context) => {
+  const value = harness();
+  context.after(() => {
+    value.bridge.dispose();
+    fs.rmSync(value.root, { recursive: true, force: true });
+  });
+  const question = value.ipcMain.handlers.get(CHANNELS.contextQuestion);
+  const selection = {
+    source: 'history', tool: 'codex', recording: 'recording', sequence: 3, prompt_sequence: 1,
+    path: 'code.py', side: 'patch', sha256: 'a'.repeat(64),
+    start_line: 1, end_line: 1, start_column: 3, end_column: 5,
+  };
+  await assert.rejects(question(value.event, selection), /open the recording/);
+  const load = value.ipcMain.handlers.get(CHANNELS.importSession)(value.event, 'recording', 'codex');
+  fs.writeFileSync(value.spawns.at(-1)[1][5], JSON.stringify({
+    schema_version: 'replay-export-1.0', session: { id: 'recording' }, records: [], timeline: [],
+  }));
+  value.children.at(-1).emit('close', 0, null);
+  await load;
+  await assert.rejects(question(value.event, { ...selection, path: '../code.py' }), /invalid/);
+  const pending = question(value.event, selection);
+  assert.deepEqual(value.spawns.at(-1)[1].slice(0, 2), ['replay-context-question', '--']);
+  assert.deepEqual(JSON.parse(value.spawns.at(-1)[1][2]), selection);
+  value.children.at(-1).stdout.emit('data', Buffer.from('{"status":"ready","question":"Recorded excerpt"}'));
+  value.children.at(-1).emit('close', 0, null);
+  assert.deepEqual(await pending, { status: 'ready', question: 'Recorded excerpt' });
 });

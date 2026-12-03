@@ -1157,6 +1157,19 @@ class ReplayStore:
         ).fetchall()
         return [StructuredTestEvidence.model_validate_json(row["record_json"]) for row in rows]
 
+    def test_evidence_for_selection(
+        self, session_id: str, record_id: str, manifest_id: str | None,
+    ) -> list[StructuredTestEvidence]:
+        rows = self.connection.execute(
+            "SELECT record_json FROM test_evidence WHERE session_id = ? AND ("
+            "json_extract(record_json, '$.command_record_id') = ? OR "
+            "(associated_manifest_id = ? AND json_extract(record_json, '$.association') "
+            "IN ('content_identity', 'controlled_no_write'))) "
+            "ORDER BY observed_at DESC, id LIMIT 2",
+            (session_id, record_id, manifest_id),
+        ).fetchall()
+        return [StructuredTestEvidence.model_validate_json(row["record_json"]) for row in rows]
+
     def delete_session(self, session_id: str) -> None:
         self._session_row(session_id)
         with self.connection:
