@@ -1,3 +1,4 @@
+.DS_Store
 .venv/
 __pycache__/
 *.py[cod]
@@ -12,4 +13,13 @@ htmlcov/
 dist/
 build/
 *.egg-info/
-
+node_modules/
+ui/dist/
+ui/dist-ssr/
+*.local
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db
+*.gguf

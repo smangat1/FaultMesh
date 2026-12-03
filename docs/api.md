@@ -1,6 +1,6 @@
 # Python API
 
-FaultMesh's Milestone 1 public API is intentionally small:
+FaultMesh's public Python API is intentionally small:
 
 ```python
 from pathlib import Path

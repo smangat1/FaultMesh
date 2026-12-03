@@ -1,8 +1,8 @@
-# Milestone 1 architecture specification
+# Architecture specification
 
 ## Scope and trust boundaries
 
-Milestone 1 is a single-investigator vertical slice for Python 3.11+ repositories. Static scanning,
+The static analysis and verification pipeline targets Python 3.11+ repositories. Static scanning,
 model inference, verification, persistence, reproduction, and reporting are separate modules. Source
 repositories and generated input are untrusted. Scanning never imports target code. Verification is
 the only component allowed to import it and normally runs in a locked-down Docker container.
@@ -79,19 +79,10 @@ The versioned public Python API is exported from `faultmesh.__init__`: `analyze_
 The exact machine-readable definitions live in `src/faultmesh/schemas.py` and are included in prompts
 through Pydantic's JSON schema.
 
-## Scoped implementation plan
-
-1. Establish schemas, AST analysis, and storage with deterministic unit tests.
-2. Add bounded inference adapters and a heuristic backend for reliable integration tests.
-3. Validate the declarative property language and implement isolated Hypothesis search.
-4. Persist experiments and implement status transitions and stable failure classification.
-5. Generate replay, pytest, JSON, and Markdown artifacts.
-6. Expose the service through a Typer CLI and validate the deliberately buggy example end to end.
-
 ## Biggest engineering risks and mitigations
 
-- **Invalid model oracles:** require explicit source evidence, a closed property language, schema
-  validation, and a Skeptic role in Milestone 2. Confidence never implies verification.
+- **Invalid model oracles:** require explicit source evidence, a closed property language, and schema
+  validation. Confidence never implies verification.
 - **Executing hostile code:** default to Docker with network off, non-root UID, read-only root, PID,
   memory, CPU, and timeout limits. The local runner is opt-in and loudly labeled unsafe.
 - **False bug classification:** distinguish property violation, target exception, harness error,
@@ -103,24 +94,7 @@ through Pydantic's JSON schema.
 - **Tiny-model JSON quality:** constrain context, include schema, validate with Pydantic, return terse
   validation feedback, and cap repair retries.
 - **Dependency-heavy repositories:** the Docker image contract is configurable; dependency building
-  and reusable environments are post-Milestone-1 work.
+  and reusable environments are left to user-configured images.
 - **Benchmark overclaiming:** record raw counts/timings only. Real-model and Docker metrics stay
   unreported until those paths run in a controlled benchmark.
-
-## Acceptance tests defining completion
-
-Milestone 1 is complete when automated tests prove all of the following:
-
-1. AST scanning finds functions and structural metadata without importing target modules.
-2. Malformed model responses and unsupported/orphaned property references are rejected.
-3. Evidence statuses cannot skip required states and revisions/edges remain queryable after reopen.
-4. The example's unspecified boundary bug yields a concrete, Hypothesis-shrunk counterexample.
-5. The counterexample violates the accepted explicit oracle in every configured confirmation trial.
-6. A replay manifest reproduces the same normalized failure fingerprint.
-7. The emitted pytest file fails against the buggy example and passes after applying the documented
-   one-line correction in a temporary copy.
-8. Incident JSON validates against `Incident`; Markdown names evidence, commands, environment,
-   repeat rate, suspected cause, limitations, and never labels the suspicion as confirmed cause.
-9. CLI analysis refuses host execution without explicit consent when Docker is unavailable.
-10. The full end-to-end test is deterministic and works with no model weights or internet access.
 

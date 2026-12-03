@@ -1,286 +1,169 @@
 # FaultMesh
 
-[![CI](https://github.com/smangat1/FaultMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/smangat1/FaultMesh/actions/workflows/ci.yml)
+FaultMesh is a local-first desktop application for observing, understanding, and reviewing AI-generated code as it is being written. It turns the waiting time during agentic coding into an interactive opportunity to follow implementation progress, inspect changes, and learn from recorded evidence.
 
-FaultMesh is an offline-first, evidence-driven bug discovery and reproduction framework for
-Python. A bounded model or deterministic proposer suggests an explicit behavioral property;
-FaultMesh validates that property, searches for a counterexample with Hypothesis, reproduces the
-failure, persists its evidence in SQLite, and emits an executable regression test plus JSON and
-Markdown incident reports.
+**Watch the agent build. Highlight what you don't understand. Review what matters.**
 
-V1 also runs an existing pytest suite in a configured, locked-down Docker container and stores an
-honest machine-readable result. This path does not call an AI model.
+FaultMesh is not a coding assistant, an IDE replacement, or a conventional Git diff viewer. It does not generate edits or manage your repository state. Instead, it runs alongside your coding agent, records what changed and when, links edits back to the prompt that triggered them, and lets you inspect diffs, test outcomes, and code selections in context.
 
-V2 optionally records per-test line and symbol observations with coverage.py dynamic contexts.
-It can inspect and export those records without the checkout, then replay one recorded failed
-pytest node in the same immutable prepared image. Coverage proves observation, not causality.
+## Application preview
 
-V3 builds a deterministic, non-executing schema 3.0 map of every Python file and symbol, honest
-static imports and possible calls, Git file/symbol changes, and an optional V2 coverage overlay.
+### Prompt-level implementation review
 
-The model is not the oracle. A finding reaches `VERIFIED` only after a validated property is
-violated by a stable, repeated execution.
+Each prompt is grouped with its changed files, activity timeline, and recorded test outcomes so you can review what an agent actually modified and whether checks passed.
 
-## Verification pipeline
+![Prompt overview in FaultMesh](docs/screenshots/01-prompt-overview.png)
 
-```mermaid
-flowchart TD
-    A["scan/index (AST)"] --> B["hypothesis proposal (local model or deterministic heuristic)"]
-    B --> C["property validation"]
-    C --> D["sandboxed execution + counterexample search (Docker by default)"]
-    D --> E["stable-failure confirmation + replay"]
-    E --> F["incident report + generated regression test"]
+### Historical code and split diff
+
+Inspect recorded file changes in source, inline diff, or side-by-side split diff views, even when a session was imported from historical agent logs containing patches only.
+
+![Split diff view in FaultMesh](docs/screenshots/02-split-diff.png)
+
+### Highlight-to-review contextual popup
+
+Select any line or block in a file or diff to inspect its recorded prompt context, preview a structured contextual question for external discussion, or request an optional local AI explanation.
+
+![Selection contextual popup in FaultMesh](docs/screenshots/03-selection-context.png)
+
+## Core capabilities
+
+- **Live Codex activity monitoring:** Follow active Codex sessions alongside a watched project folder and view committed file changes as they arrive.
+- **Incremental filesystem and agent-event ingestion:** Poll UTF-8 project files with metadata stability checks and ingest agent session transcripts without modifying the target repository.
+- **Prompt-level implementation review:** Navigate sessions by prompt, inspect changed-file summaries, and drill into individual file edit groups and command runs.
+- **Historical source and patch inspection:** View full before/after file snapshots when captured live, or inspect recorded unified patches when reviewing imported history.
+- **Inline and split diffs:** Switch between source (via Monaco Editor), inline diff, and side-by-side split diff views.
+- **Persistent recordings and historical revisions:** Store sessions in a local SQLite database with content-addressed file snapshots and exportable JSON bundles.
+- **Recorded test outcomes and implementation failures:** Surface observed test executions, exit codes, and failure outputs alongside the edits that produced them.
+- **Selection-specific contextual evidence:** Highlight code in any view to see the originating prompt, activity details, and surrounding diff context.
+- **Optional local AI explanations:** Configure a local GGUF model via `llama.cpp` to explain selected code on demand. Recording and review work without any model installed.
+- **Contextual question previews and exports:** Preview and copy a self-contained question packet containing the selected code, file path, checkpoint, and prompt context.
+
+## How it works
+
+FaultMesh separates local observation and storage in Python from the desktop interface in Electron and React:
+
+```text
++-----------------------+      JSON / NDJSON (stdio)      +---------------------------+
+|  Project Folder       | ------------------------------> |  Python Backend           |
+|  ~/.codex/sessions    |                                 |  (faultmesh CLI)          |
++-----------------------+                                 |  - spectate & replay      |
+                                                          |  - SQLite + content store |
+                                                          |  - optional llama.cpp     |
+                                                          +-------------+-------------+
+                                                                        |
+                                                                   IPC (fixed argv)
+                                                                        |
+                                                          +-------------v-------------+
+                                                          |  Electron Main & Preload  |
+                                                          |  (sandboxed path guard)   |
+                                                          +-------------+-------------+
+                                                                        |
+                                                                        v
+                                                          +---------------------------+
+                                                          |  React + TypeScript UI    |
+                                                          |  (Monaco Editor & diffs)  |
+                                                          +---------------------------+
 ```
 
-## Example demonstration run
+- **Python backend (`src/faultmesh/`):** Handles filesystem polling (`spectate`), Codex session discovery and parsing, SQLite metadata persistence, content-addressed file snapshot storage, and optional `llama.cpp` (`llama-server` / `llama-completion`) inference.
+- **Electron shell (`ui/electron/`):** Manages the desktop window, native folder picker, and a strict IPC boundary. Project paths stay in the main process and backend commands are invoked with fixed argument arrays rather than shell interpolation.
+- **Frontend (`ui/src/`):** Built with React, TypeScript, Vite, and Monaco Editor. Renders the session library, prompt overviews, source/inline/split diffs, and the selection contextual bar.
 
-> [!NOTE]
-> **Demonstration fixture label**: The output and artifacts below are from a demonstration run against the bundled, seeded fixture (`examples/buggy_python_project`) using the deterministic, docstring-grounded heuristic backend (`--model heuristic`) and local execution (`--allow-local-execution`). This demonstrates FaultMesh's pipeline machinery, counterexample search, and output formats; it is **not** evidence of what a real small language model finds. For real-model validation using Qwen2.5-Coder-1.5B under locked-down Docker sandboxing, see [docs/milestone-1-validation.md](docs/milestone-1-validation.md).
+## Getting started
 
-Running the analysis command:
+### Requirements
 
-```console
-faultmesh analyze examples/buggy_python_project --model heuristic --allow-local-execution
-```
+- **Operating system:** Verified on macOS (Apple Silicon). Linux and Windows are not yet verified end-to-end.
+- **Python:** 3.11 or newer.
+- **Node.js:** 22.12.0 or newer (with `npm`).
+- **Optional:** `llama.cpp` (`llama-server` or `llama-completion`) and a local GGUF model if you want on-device code explanations.
 
-Emits the investigation summary:
+### Installation
 
-```json
-{
-  "investigation_id": "inv-681652599c89",
-  "indexed_functions": 3,
-  "hypotheses": [
-    "hyp-e51c54fec6da"
-  ],
-  "incidents": [
-    "inc-f736512d10e4"
-  ],
-  "evidence_database": "/Users/samyanmangat/Downloads/FaultMesh/examples/buggy_python_project/.faultmesh/evidence.sqlite3",
-  "sandbox": "local-subprocess-UNSAFE",
-  "model_calls": 3
-}
-```
+Clone the repository and install both the Python backend and the Electron frontend from a clean checkout:
 
-### Verified incident report excerpt (`report.md`)
+```sh
+git clone https://github.com/smangat1/FaultMesh.git
+cd FaultMesh
 
-````markdown
-# bounded_increment violates its documented boundary
-
-**Verification status:** `VERIFIED`  
-**Incident:** `inc-f736512d10e4`  
-**Hypothesis:** `hyp-e51c54fec6da`  
-**Model confidence (not verification):** 0.78
-
-## Summary
-
-FaultMesh observed a stable violation of an explicit property for
-`bounded_increment`. The failure reproduced in
-3/3 confirmation runs
-(100.0%).
-
-## Affected source
-
-- `src/buggy_python_project/bounds.py:1-8`
-
-## Expected behavior and evidence
-
-The result is less than or equal to maximum.
-
-Oracle: The function docstring states that the result must never exceed maximum.
-
-## Observed behavior
-
-returned 1; expected result <= maximum (0)
-
-Counterexample:
-
-```json
-{
-  "maximum": 0,
-  "value": 0
-}
-```
-
-Failure fingerprint: `eead832e25ee2c693e55aa6e`
-````
-
-### Generated regression test (`test_inc_f736512d10e4.py`)
-
-Verbatim regression test emitted under `.faultmesh/incidents/inc-f736512d10e4/`:
-
-```python
-"""Regression test generated by FaultMesh for inc-f736512d10e4."""
-import importlib.util
-import json
-import os
-from pathlib import Path
-
-repository = Path(os.environ.get("FAULTMESH_REPOSITORY", '/Users/samyanmangat/Downloads/FaultMesh/examples/buggy_python_project')).resolve()
-source = (repository / 'src/buggy_python_project/bounds.py').resolve()
-assert source.is_relative_to(repository), "source path escaped repository"
-module_spec = importlib.util.spec_from_file_location("_faultmesh_regression_target", source)
-assert module_spec is not None and module_spec.loader is not None
-module = importlib.util.module_from_spec(module_spec)
-module_spec.loader.exec_module(module)
-function = module
-for name in 'bounded_increment'.split("."):
-    function = getattr(function, name)
-arguments = json.loads('{"maximum": 0, "value": 0}')
-
-
-def test_inc_f736512d10e4() -> None:
-    result = function(**arguments)
-    assert result <= arguments['maximum']
-```
-
-## Milestone 1 status
-
-Current status: Milestone 1 vertical slice is complete and validated on offline local hardware per docs/milestone-1-validation.md; further milestones are planned and in progress.
-
-Implemented:
-
-- Python AST indexing with hashes, functions, classes, calls, branches, handlers, and assertions.
-- A versioned Pydantic contract for hypotheses and executable property specifications.
-- llama.cpp server and CLI adapters with JSON validation, repair retries, and usage metadata.
-- Safe compilation of a small precondition subset into executable property constraints.
-- A documented deterministic heuristic backend for offline integration testing.
-- An SQLite evidence graph with typed records, edges, revisions, and guarded state transitions.
-- Allowlisted property/oracle validation, Hypothesis counterexample search and shrinking.
-- A Docker sandbox (secure default) and an explicit unsafe local subprocess fallback.
-- Stable-failure confirmation, fingerprints, replay, pytest artifact generation, and Markdown/JSON
-  reports.
-- A deliberately buggy example and end-to-end tests.
-
-Validated on an 8 GB Apple M2 with llama.cpp 0.7.0, the official Qwen2.5-Coder-1.5B-Instruct
-Q4_K_M GGUF, and an ARM64 Docker engine: both the `llama-server` path and the batch
-`llama-completion` CLI path proposed the boundary hypothesis, the locked-down container found and
-shrank the counterexample, and saved-artifact replay matched the failure fingerprint. See
-[docs/milestone-1-validation.md](docs/milestone-1-validation.md) for exact versions, measurements,
-isolation probes, and remaining limitations. Multi-agent roles and flaky-test investigation belong
-to later milestones.
-
-## V1 project runner status
-
-V1 passed its real-project gate on 2026-10-26. FaultMesh ran all 502 tests from a pinned hpack
-revision twice in offline containers, recorded two independent passing runs, preserved the target
-checkout, and correctly reported controlled failure and timeout cases. The runtime used a
-read-only source mount and root filesystem, a non-root user, no network, no effective capabilities,
-`no-new-privileges`, and CPU, memory, PID, and time limits.
-
-The supported boundary is deliberately small: Git checkouts, digest-pinned Python images, simple
-`name==version` test dependencies, and argv-form pytest commands. It does not install the target
-package or run project setup hooks. See [docs/v1-project-runner.md](docs/v1-project-runner.md) for
-the V1 boundary and [docs/v2-test-evidence.md](docs/v2-test-evidence.md) for V2 observation,
-replay, acceptance evidence, and limitations.
-
-## Install and run
-
-```console
-python3.11 -m venv .venv
+python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'
-faultmesh analyze examples/buggy_python_project --model heuristic --allow-local-execution
+
+cd ui
+npm ci
+cd ..
 ```
 
-The local runner executes repository code on the host and is intended only for trusted fixtures.
-For an untrusted repository, omit `--allow-local-execution`; FaultMesh uses Docker with networking
-disabled, a read-only root filesystem, resource limits, and a non-root user.
-Add `--json-logs` to emit redacted, machine-readable progress events on stderr while keeping the
-execution summary on stdout.
+### Launch the desktop app
 
-For llama.cpp's OpenAI-compatible server:
+From the repository root:
 
-```console
-faultmesh analyze ./repository --model llama-server \
-  --llama-endpoint http://127.0.0.1:8080/v1/chat/completions
+```sh
+./run-desktop.sh
 ```
 
-Or configure `.faultmesh.toml` (see [docs/configuration.md](docs/configuration.md)). Other commands:
+Or from `ui/`:
 
-```console
-faultmesh reproduce <incident-id> --repository ./repository
-faultmesh report <incident-id> --repository ./repository --format markdown
-faultmesh inspect ./repository
-faultmesh run-tests --observe /path/to/project-run.toml
-faultmesh test-run <run-id> --config /path/to/project-run.toml
-faultmesh test-cases <run-id> --config /path/to/project-run.toml
-faultmesh test-evidence <run-id> '<exact-node-id>' --config /path/to/project-run.toml
-faultmesh replay-test <run-id> '<exact-failed-node-id>' --config /path/to/project-run.toml
-faultmesh export-run <run-id> --config /path/to/project-run.toml
-faultmesh structure /path/to/project --out structure.json
-faultmesh structure-summary structure.json
-faultmesh replay-start /path/to/project --codex-version 'codex-cli 0.165.0-alpha.1.2'
-faultmesh replay-timeline <session-id>
-faultmesh replay-checkpoint <session-id> 3
-faultmesh replay-export <session-id> --out replay.json
-faultmesh replay-view-export replay.json --sequence 3
-faultmesh replay-demo
+```sh
+npm run desktop
 ```
 
-See [docs/architecture.md](docs/architecture.md) for architecture, contracts, risks, the complete
-data flow, and Milestone 1 acceptance criteria. The supported programmatic surface is documented in
-[docs/api.md](docs/api.md). To reproduce the automated, Docker-isolation, and real-model checks, use
-the copy-paste procedure in [docs/testing.md](docs/testing.md).
+### Watching a project and using Codex
 
-The schema 3.0 structure contract, static-evidence limits, Git comparison behavior, V2 join, and
-real-project V3 acceptance are documented in
-[docs/v3-static-structure.md](docs/v3-static-structure.md).
+1. Click **Watch project** in FaultMesh and select your project directory.
+2. Start or continue a Codex session in that same directory as you normally would.
+3. FaultMesh discovers matching local Codex sessions and displays live file changes and prompt activity as they commit.
+4. Click any prompt in the sidebar to open its overview, then select a changed file to switch between **Source**, **Inline diff**, and **Split diff** views.
+5. Highlight any lines in the code or diff to inspect recorded context, copy a contextual question, or ask the optional local AI.
 
-The new local capture boundary, frozen capture contract, privacy defaults and no-model offline
-playback are documented in [docs/replay-capture-boundary.md](docs/replay-capture-boundary.md),
-[docs/replay-capture-format.md](docs/replay-capture-format.md),
-[docs/replay-format.md](docs/replay-format.md) and
-[docs/replay-usage.md](docs/replay-usage.md). The investigator and isolated failed-test rerun remain
-separate features; neither is a prerequisite for viewing a saved agent recording.
+### Optional local AI setup
 
-## How the local model is used and checked
+FaultMesh works without a language model. If you want local explanations for highlighted code:
 
-The optional local model writes chapter titles, plain step explanations, a session summary, and
-small typed claim proposals. FaultMesh redacts the evidence first, runs the model through a
-loopback-only `llama-server`, and checks every typed claim against recorded commands, transcript
-spans, or reconstructed file state. Model prose is always labeled as interpretation. A claim only
-turns green when the deterministic checker supports it; contradictions are red, while incomplete
-or derived evidence stays yellow. Imported sessions still open with deterministic template text if
-no model is installed or inference fails. Nothing is sent to a hosted inference service.
+1. Click **Local AI** in the top bar (or **Set up Local AI** from the selection popup).
+2. Download a supported GGUF model through the setup drawer or point FaultMesh to an existing local `.gguf` file.
+3. Ensure `llama.cpp` (`llama-server` or `llama-completion`) is available on your system.
 
-The synthetic gold set can be reproduced with `python scripts/eval_slm_gold.py`. On 2026-10-30,
-the checker-only, no-model baseline printed:
+## Privacy and local operation
 
-| Cases | Claims | Green | Yellow | Red | Rejected/downgraded | Unknowns stayed unknown | Expected matches | Fallback rate |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 9 | 9 | 4 | 2 | 3 | 5 | 2 | 9 | 100% |
+- **Local storage:** Recordings, snapshots, and session metadata are stored locally under `~/.faultmesh/replay` (or a custom `--store` directory).
+- **Read-only discovery:** History discovery inspects only `~/.codex/sessions` and `~/.claude/projects`. Watching a project reads only UTF-8 text files within the selected directory, skipping `.git`, dependency directories, binaries, and secret-like filenames.
+- **No external telemetry or cloud AI:** FaultMesh does not transmit recordings, source code, or prompts to external services, and does not automatically call cloud AI APIs to explain code.
+- **Sensitive data notice:** Recorded agent transcripts, command outputs, and source files may contain sensitive information such as credentials or proprietary code. FaultMesh applies best-effort pattern redaction before persistence, which reduces accidental exposure but is not a secrecy guarantee. Review exported JSON recordings before sharing them.
 
-The fallback rate is 100% because this row intentionally runs without a model. No configured local
-model was present on the evaluation machine, so no 3B result is reported. Pass `--model` to run the
-same packets through a configured local model before deterministic checking.
+## Current limitations
 
-## Try it manually
+- **Patch-only historical recordings:** Sessions imported from historical Codex logs contain unified patches rather than full before/after file bytes unless paired with a live capture or linked project snapshots.
+- **Incomplete intermediate evidence:** Filesystem polling samples metadata at intervals; rapid intermediate edits between settled checkpoints are not captured.
+- **Uncertain attribution:** Externally observed filesystem changes outside a paired tool hook cannot be conclusively attributed to the agent versus manual edits.
+- **Local model accuracy:** Optional local language models can produce inaccurate or incomplete explanations. Explanations are advisory and separate from recorded evidence.
+- **Agent support:** Live and historical session support targets Codex (`~/.codex/sessions`). Claude Code history import currently recognizes only its documented provisional format.
+- **Platform verification:** Tested on macOS (Apple Silicon). Linux and Windows desktop execution have not been verified.
 
-1. **Terminal 1:** Run `python scripts/spectate_demo_editor.py`. It prints a copy folder path and waits for Enter. Leave it waiting and do not press Enter yet.
-2. Watch that printed copy folder, either way:
-   - **Desktop app:** Run `./run-desktop.sh`, choose the printed copy folder, and start watching.
-   - **Command line:** Open a second terminal (Terminal 1 must stay open and waiting) and run `faultmesh spectate <the printed copy path>`.
-3. Go back to Terminal 1 and press Enter. The edits happen on the copy and events appear in the watcher.
+## Development and testing
 
-To edit by hand instead, open the same printed copy folder in VS Code (not the repository's `examples/vscode_playground`) while the watcher runs on it.
+Run the Python checks from the repository root:
 
-> [!NOTE]
-> Today on `main`, live spectate streams stable fact records (`spectate-1.0`) such as file changes, diffs, and parse-error retention. Live map binding and code/diff view wiring are not completed until PR #8 lands.
-
-## Safety
-
-Scanning is non-executing. Verification is a separate phase. Docker is the product default and
-network access is disabled. The worker rejects source that no longer matches the scan-time content
-hash and replay input outside the accepted property domain. Host execution requires the explicit
-`--allow-local-execution` flag and is not a security boundary. FaultMesh never publishes findings.
-
-## Development
-
-```console
-python -m pytest
-ruff check .
-mypy
+```sh
+.venv/bin/ruff check .
+.venv/bin/mypy
+.venv/bin/pytest -m 'not container'
 ```
 
-Contributions are welcome; read [CONTRIBUTING.md](CONTRIBUTING.md). FaultMesh is licensed under the
-Apache License 2.0.
+Run the frontend and Electron tests and build the production bundle from `ui/`:
+
+```sh
+cd ui
+npm test
+npm run build
+```
+
+Docker-based sandbox integration tests (`tests/integration/*_container.py`) require a running Docker daemon and `FAULTMESH_RUN_CONTAINER_TESTS=1`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/testing.md](docs/testing.md) for additional developer details.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE). Optional GGUF models downloaded or configured by the user are governed by their own third-party licenses and are not redistributed with FaultMesh.

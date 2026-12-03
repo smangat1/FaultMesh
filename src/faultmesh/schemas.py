@@ -313,7 +313,7 @@ class PropertySpec(StrictModel):
 
 
 class ProposedHypothesis(StrictModel):
-    """The only model-authored payload accepted by the Milestone 1 Scout."""
+    """The only model-authored payload accepted by the Scout."""
 
     description: str = Field(min_length=1)
     source_references: list[SourceReference] = Field(min_length=1)

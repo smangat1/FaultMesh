@@ -22,8 +22,8 @@ reassigned after tuning.
 
 Status: **PRELIMINARY/UNVALIDATED**.
 
-Implemented measurements, actual local-model results and human judgments will be recorded here in
-Phase 4B. Until real held-out runs and independent human labels exist, the final evaluation gate is
+Implemented measurements, actual local-model results and human judgments will be recorded here once
+collected. Until real held-out runs and independent human labels exist, the final evaluation gate is
 pending. Synthetic checker tests can prove deterministic behavior on their cases; they cannot
 establish natural SLM quality, usefulness or universal soundness.
 

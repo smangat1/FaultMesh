@@ -1,4 +1,4 @@
-"""Public orchestration API for the Milestone 1 vertical slice."""
+"""Public orchestration API for repository analysis and incident reproduction."""
 
 from __future__ import annotations
 

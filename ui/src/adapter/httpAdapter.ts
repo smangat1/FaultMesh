@@ -29,7 +29,7 @@ export class HttpAdapter implements FaultMeshAdapter {
   async getRuns(): Promise<RunSummary[]> {
     throw new Error(
       `HttpAdapter.getRuns() not implemented. Target: ${this.baseUrl}/runs. ` +
-        'Backend service contract is pending Milestone 2 completion.'
+        'Backend HTTP service contract is not yet implemented.'
     );
   }
 

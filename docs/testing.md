@@ -1,7 +1,7 @@
 # Testing FaultMesh locally
 
-These commands reproduce the Milestone 1 checks on the validated 8 GiB Apple M2 setup. Run them
-from the FaultMesh repository root. They do not use heuristic inference or host execution for the
+These commands reproduce the local test checks on macOS (Apple Silicon). Run them from the
+FaultMesh repository root. They do not use heuristic inference or host execution for the
 real-model validation.
 
 ## Fast automated checks
@@ -143,7 +143,7 @@ rsync -a --exclude=.faultmesh --exclude=.hypothesis --exclude=__pycache__ \
 
 Do not pass `--allow-local-execution`. A successful summary reports `"sandbox": "docker"`, three
 real model calls for the bundled fixture, and one incident. The exact hypothesis text can vary, so
-success means a validated property violation—not a byte-for-byte match to an earlier response.
+success means a validated property violation, not a byte-for-byte match to an earlier response.
 
 Copy the printed incident ID and replay it from the saved artifact:
 

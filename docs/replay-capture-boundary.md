@@ -7,7 +7,7 @@ Codex tool call by using synchronous `PreToolUse` and `PostToolUse` hooks. The t
 the same `tool_use_id`, so a snapshot pair can be attributed to that logged tool invocation. This is
 an exact **tool boundary**, not a syscall or individual-write trace.
 
-The supported Phase 1 granularity is therefore:
+The supported capture granularity is therefore:
 
 - exact pre-tool and settled post-tool bytes for observed `Bash` and `apply_patch` calls;
 - an initial selected-root snapshot;
@@ -15,7 +15,7 @@ The supported Phase 1 granularity is therefore:
   when a tool path does not support hooks;
 - no assertion that a byte change was authored by the agent outside a complete supported hook pair.
 
-Phase 1 may proceed at this boundary. Checkpoint-only fallback approval is not needed for the
+Capture may proceed at this boundary. Checkpoint-only fallback is not needed for the
 tested adapter.
 
 This exact-byte capture path is distinct from read-only history import. History discovery inspects
@@ -119,7 +119,7 @@ paths are not source fixtures.
 
 ## Evidence states
 
-Phase 1 must preserve these distinctions:
+Captures must preserve these distinctions:
 
 - `observed`: a snapshot was read and hashed at one hook boundary;
 - `merged`: adjacent post/pre snapshots have identical manifests and may share content objects,

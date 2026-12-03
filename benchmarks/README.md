@@ -1,7 +1,6 @@
 # Benchmarks
 
-The reproducible benchmark harness is a Milestone 4 deliverable. This directory is deliberately not
-populated with invented measurements. The Milestone 1 end-to-end fixture under
+This directory is deliberately not populated with invented measurements. The end-to-end fixture under
 `examples/buggy_python_project` is an acceptance test, not evidence of comparative performance.
 
 Future benchmark records will include buggy and corrected implementations, ground truth,

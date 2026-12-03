@@ -66,7 +66,7 @@ by the immutable session content hash. Operation keys include cache version
 Cache rows are committed only after a complete schema-valid result or explicit fallback exists.
 Stopping chapter titling therefore leaves the last streamed mixed deterministic/model state valid.
 
-## Measured local run — 2026-10-31
+## Measured local run (2026-10-31)
 
 Hardware was a Mac14,15 with Apple M2, 8 GiB unified memory and arm64 macOS. The app used
 Qwen2.5-3B-Instruct Q4_K_M through the managed loopback-only `llama-server`. The real Codex thread

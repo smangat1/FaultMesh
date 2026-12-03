@@ -121,9 +121,9 @@ MIT-licensed `python-hyper/hpack` revision
 `c2edbee3b5508e0b1689877fe6f173eafb097aef`:
 
 ```console
-faultmesh structure /Users/samyanmangat/Downloads/FaultMesh-v3-validation-20261026-99x692/hpack-clean \
+faultmesh structure /path/to/hpack-clean \
   --coverage /tmp/faultmesh-v2-export-check.json \
-  --out /Users/samyanmangat/Downloads/FaultMesh-v3-validation-20261026-99x692/hpack-clean-structure.json
+  --out /tmp/hpack-clean-structure.json
 faultmesh structure src --out /tmp/faultmesh-v3-self-src.json
 ```
 

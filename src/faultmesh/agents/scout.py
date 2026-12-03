@@ -1,4 +1,4 @@
-"""Milestone 1 Code Scout agent."""
+"""Code Scout agent for property hypothesis generation."""
 
 from __future__ import annotations
 
