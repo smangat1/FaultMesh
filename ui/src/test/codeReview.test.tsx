@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ReplayAdapter } from '../adapter/replayAdapter';
 import { CodeReview } from '../components/replay/CodeReview';
@@ -103,5 +103,33 @@ describe('recorded file review', () => {
     expect(screen.queryByRole('button', { name: `Open tab ${tests}` })).toBeNull();
     expect(screen.getByRole('button', { name: `Open tab ${destination}` }).getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByRole('button', { name: `Open tab ${src}` })).toBeDefined();
+  });
+
+  it('renders split patch view and opens selection popover on highlighted patch text', () => {
+    const file = changed('src/app.py');
+    const { exported, entries } = testRecording([file]);
+    const adapter = new ReplayAdapter({ ...exported, timeline: entries, manifests: [] }, 'synthetic_fixture');
+    const onExplain = vi.fn();
+    render(<CodeReview adapter={adapter} entries={entries} prompt={null} sequence={1}
+      onSelectSequence={vi.fn()} onInteract={vi.fn()} onExplain={onExplain} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Split diff' }));
+    const splitPatch = screen.getByTestId('review-split-patch');
+    expect(splitPatch.textContent).toContain('old');
+    expect(splitPatch.textContent).toContain('new');
+    expect(screen.getByText('Before')).toBeDefined();
+    expect(screen.getByText('After')).toBeDefined();
+
+    const origGetSelection = window.getSelection;
+    window.getSelection = (() => ({ toString: () => '-old\n+new' })) as typeof window.getSelection;
+    try {
+      fireEvent.mouseUp(splitPatch);
+      const popover = screen.getByRole('region', { name: 'Review selection' });
+      expect(popover.textContent).toContain('Selected 2 patch lines');
+      fireEvent.click(within(popover).getByRole('button', { name: 'Explain change checkpoint' }));
+      expect(onExplain).toHaveBeenCalledWith(1);
+    } finally {
+      window.getSelection = origGetSelection;
+    }
   });
 });

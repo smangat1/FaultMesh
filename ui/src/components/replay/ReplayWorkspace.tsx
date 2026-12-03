@@ -1353,6 +1353,9 @@ export const ReplayWorkspace: React.FC<ReplayWorkspaceProps> = ({
           onSelectSequence={handleUserSelectSequence}
           onInteract={pausePlayback}
           onExplain={onExplainStep && importedSessionId ? explain : undefined}
+          explainSelection={onExplainCode
+            ? (range) => onExplainCode(range, promptRangeTimeline.map(({ sequence }) => adapter.getRecordForSequence(sequence)).find((record) => record?.prompt_text)?.sequence ?? null)
+            : undefined}
         >
           {(importedSessionId || narration || promptInterpretation) && (
             <section className="review-explanation" aria-label="Local explanation">

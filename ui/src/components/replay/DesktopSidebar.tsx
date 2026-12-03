@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Folder, MessageSquare, RefreshCw, Search, Terminal } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder, MessageSquare, Play, RefreshCw, Search, Terminal } from 'lucide-react';
 import type {
   HistoryPromptSummary, HistorySearchSession, HistorySession, SavedReview, SpectateBridge,
 } from '../../spectate/types';
@@ -30,6 +30,7 @@ type Props = {
   onLive: (target: LiveTarget) => void;
   savedView?: { id: string; target: LiveTarget; prompts: LiveReviewState['prompts'] } | null;
   onSaved?: (recording: SavedReview, target: LiveTarget) => void;
+  onWatchProject?: () => void;
 };
 
 type PromptState = { digest?: string; prompts?: HistoryPromptSummary[]; error?: string };
@@ -42,10 +43,11 @@ const countLabel = (count: number | null) => count === null ? 'Prompts unavailab
 
 function targetFor(session: HistorySession): SessionTarget {
   const recorded = session.source_title?.trim();
+  const fallback = `Session · ${displayTime(session.started_at || session.ended_at) || 'Recorded'}`;
   return {
     id: session.session_id, tool: session.tool, project: session.project_display_name,
     title: promptTitle(recorded && !/^untitled(?: session)?$/i.test(recorded) ? recorded
-      : session.first_prompt_preview || session.catalog_first_user_message_preview, 'Untitled session'),
+      : session.first_prompt_preview || session.catalog_first_user_message_preview, fallback),
     source: 'history',
   };
 }
@@ -53,7 +55,7 @@ function targetFor(session: HistorySession): SessionTarget {
 export function DesktopSidebar({
   bridge, selected, activePrompt, onSession, onPrompt,
   live, liveProject, watching, liveOpen, liveTarget, onLive,
-  savedView, onSaved,
+  savedView, onSaved, onWatchProject,
 }: Props) {
   const [sessions, setSessions] = useState<HistorySession[]>([]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -294,12 +296,20 @@ export function DesktopSidebar({
               const selectedGroup = group.some((session) => session.session_id === selected?.id && session.tool === selected.tool);
               const open = expanded[key] ?? (selectedGroup || groupIndex === 0);
               return <section key={key}>
-                <button type="button" className="desktop-project-row" aria-expanded={open}
-                  onClick={() => setExpanded((value) => ({ ...value, [key]: !open }))}>
-                  {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <Folder size={14} /><strong>{group[0].project_display_name}</strong>
-                  <small>{group.length}</small>
-                </button>
+                <div className="desktop-project-header">
+                  <button type="button" className="desktop-project-row" aria-expanded={open}
+                    onClick={() => setExpanded((value) => ({ ...value, [key]: !open }))}>
+                    {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <Folder size={14} /><strong>{group[0].project_display_name}</strong>
+                    <small>{group.length}</small>
+                  </button>
+                  {onWatchProject && (
+                    <button type="button" className="desktop-project-watch" title="Watch a project live"
+                      aria-label={`Watch ${group[0].project_display_name} live`} onClick={onWatchProject}>
+                      <Play size={10} /><span>Watch</span>
+                    </button>
+                  )}
+                </div>
                 {open && group.map((session) => {
                   const target = targetFor(session);
                   const sessionKey = `${target.tool}:${target.id}`;

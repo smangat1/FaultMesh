@@ -4,9 +4,9 @@ import type { ReplayAdapter, ReplayPromptGroup } from '../../adapter/replayAdapt
 import type { TimelineEntry } from '../../replay/types';
 import { plainReplayStepLabel } from '../../replay/stepLabel';
 import {
-  changeAtCheckpoint, fileEvidence, indexReviewChanges, type FileEvidence,
+  changeAtCheckpoint, fileEvidence, indexReviewChanges, type CodeRange, type CodeSelectionResponse, type FileEvidence,
 } from '../../replay/reviewEvidence';
-import { HistoricalEditor } from './HistoricalEditor';
+import { HistoricalEditor, type EditorMode } from './HistoricalEditor';
 import { promptTitle } from '../../replay/promptTitle';
 
 type ReviewReader = Pick<ReplayAdapter, 'getRecordForSequence' | 'getTimelineEntry'
@@ -216,7 +216,7 @@ function Activity({ adapter, entries, sequence, onSelect, limit, newestFirst, sh
 }
 
 export function CodeReview({ adapter, entries, prompt, sequence, onSelectSequence, onInteract,
-  onExplain, children, loadFile, promptLabel = 'User prompt', activityLimit,
+  onExplain, explainSelection, children, loadFile, promptLabel = 'User prompt', activityLimit,
   compact = false }: {
   adapter: ReviewReader;
   entries: TimelineEntry[];
@@ -225,6 +225,7 @@ export function CodeReview({ adapter, entries, prompt, sequence, onSelectSequenc
   onSelectSequence: (sequence: number) => void;
   onInteract: () => void;
   onExplain?: (sequence: number) => void;
+  explainSelection?: (range: CodeRange) => Promise<CodeSelectionResponse>;
   children?: ReactNode;
   loadFile?: (sequence: number, path: string) => Promise<FileEvidence>;
   promptLabel?: string;
@@ -240,6 +241,7 @@ export function CodeReview({ adapter, entries, prompt, sequence, onSelectSequenc
   const [openFiles, setOpenFiles] = useState<string[]>(() => preferredFile ? [preferredFile] : []);
   const [filesCollapsed, setFilesCollapsed] = useState(false);
   const [activityCollapsed, setActivityCollapsed] = useState(false);
+  const [editorMode, setEditorMode] = useState<EditorMode>('inline');
   const visibleTabs = openFiles.filter((file) => files.has(file));
   const activeFile = preferredFile && visibleTabs.includes(preferredFile) ? preferredFile : visibleTabs[0] ?? null;
   const selectedChange = activeFile ? changeAtCheckpoint(files.get(activeFile) ?? [], sequence) : undefined;
@@ -329,7 +331,9 @@ export function CodeReview({ adapter, entries, prompt, sequence, onSelectSequenc
         )}
         {activeFile && evidence
           ? <HistoricalEditor path={activeFile} evidence={evidence} sequence={sequence}
-              onExplain={onExplain && changeSequence !== null ? () => onExplain(changeSequence) : undefined} />
+              mode={editorMode} onModeChange={setEditorMode}
+              onExplain={onExplain && changeSequence !== null ? () => onExplain(changeSequence) : undefined}
+              explainSelection={explainSelection} />
           : <div className="review-empty">{currentEvidence?.error ? 'Historical file evidence is unavailable.'
             : loadFile && requestKey ? 'Loading historical evidence…'
               : loadFile && activeFile ? 'No version of this file was recorded at this checkpoint.'

@@ -1112,7 +1112,6 @@ export const App: React.FC<AppProps> = ({
     setDesktopSelection(target);
     setDesktopFocus(undefined);
     setImportError(null);
-    setCurrentScreen('selector');
   };
   const openDesktopPrompt = async (target: SessionTarget, sequence?: number) => {
     const request = ++desktopRequest.current;
@@ -1129,7 +1128,6 @@ export const App: React.FC<AppProps> = ({
       return;
     }
     setDesktopLoading(true);
-    setCurrentScreen('selector');
     try {
       await handleImportSession(target.id, target.tool, sequence, target.source, request);
     } catch (err) {
@@ -1371,6 +1369,7 @@ export const App: React.FC<AppProps> = ({
             <span>{desktopSelection.project}</span><ChevronRight size={13} />
             <span title={desktopSelection.title}>{desktopSelection.title}</span>
           </> : <span>{currentScreen === 'workspace' ? 'Opened recording' : 'Session library'}</span>}
+          {desktopLoading && <span className="desktop-loading-pill" role="status">Loading prompt…</span>}
         </div>
         <div className="desktop-chrome-actions">
           {spectate.watching && <button type="button" className="desktop-action"
@@ -1400,6 +1399,7 @@ export const App: React.FC<AppProps> = ({
             prompts: savedReview.state.recording === desktopSaved.id ? savedReview.state.prompts : [],
           } : null}
           onSaved={(recording, target) => void openSaved(recording, target)}
+          onWatchProject={() => void startLiveProject()}
           onLive={(target) => {
             desktopRequest.current += 1;
             setDesktopLoading(false);
@@ -1447,10 +1447,23 @@ export const App: React.FC<AppProps> = ({
         ) : desktop ? (
           <section className="desktop-empty" aria-label="Review workspace">
             <div>
-              <h1>{desktopLoading ? 'Opening recording…' : desktopSelection?.title ?? 'Session review'}</h1>
-              <p>{desktopLoading ? 'Loading recorded code and activity.'
+              <h1>{desktopLoading ? 'Importing session…' : desktopSelection?.title ?? 'Select a project to watch or review'}</h1>
+              <p>{desktopLoading
+                ? 'Loading recorded code and activity. Large sessions may take a few seconds on first open; switching prompts in the same session is instant.'
                 : desktopSelection ? 'Select a user prompt in the sidebar to review its code and activity.'
-                  : 'Choose a recorded session in the sidebar, or watch a project to review live activity.'}</p>
+                  : 'Watch a live project folder to follow Codex as it edits files, or pick any recorded prompt from the sidebar.'}</p>
+              {!desktopLoading && !desktopSelection && (
+                <div className="desktop-empty-actions">
+                  <button type="button" className="desktop-action desktop-action-primary"
+                    disabled={spectate.busy} onClick={() => void startLiveProject()}>
+                    <FolderOpen size={15} />Watch project
+                  </button>
+                  <button type="button" className="desktop-action"
+                    onClick={() => void handleOpenRecordingDialog()}>
+                    <FileUp size={15} />Open recording
+                  </button>
+                </div>
+              )}
               {spectate.statusNote && <p role="status">{spectate.statusNote}</p>}
             </div>
           </section>
